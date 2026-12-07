@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Voice-Aware Collections Agent â€” Live Demo</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { font-family: ui-sans-serif, system-ui, sans-serif; margin: 0; background: #0b1020; color: #e8ecff; }
+    main { max-width: 900px; margin: 0 auto; padding: 32px 20px 60px; }
+    h1 { font-size: 22px; margin: 0 0 6px; }
+    .sub { color: #9aa4c7; font-size: 14px; margin-bottom: 24px; }
+    .card { background: #141a33; border: 1px solid #263057; border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+    button { background: #5b6cff; color: white; border: 0; border-radius: 9px; padding: 10px 16px; font-size: 14px; font-weight: 600; cursor: pointer; }
+    button:disabled { opacity: .5; cursor: default; }
+    button.secondary { background: #2a3358; }
+    #status { font-weight: 700; }
+    .ok { color: #4ade80; } .bad { color: #f87171; } .warn { color: #fbbf24; }
+    ul { margin: 8px 0 0; padding-left: 20px; }
+    li { margin: 4px 0; font-size: 14px; }
+    .badge { display: inline-block; font-size: 11px; padding: 2px 8px; border-radius: 999px; margin-left: 6px; }
+    .badge.agent { background: #3b2a6b; color: #c4b5fd; }
+    .badge.caller { background: #123a2c; color: #86efac; }
+    .badge.left { background: #3a1f24; color: #fca5a5; }
+    pre { background: #0a0f22; border-radius: 8px; padding: 12px; font-size: 12px; overflow: auto; max-height: 280px; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; }
+    code { color: #a5b4fc; }
+    .note { font-size: 12px; color: #fbbf24; margin-top: 10px; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Voice-Aware Collections Assistant</h1>
+  <div class="sub">LiveKit calling agent Â· two-lane paralinguistic safety demo</div>
+
+  <div class="card">
+    <div class="row" style="align-items:center; justify-content:space-between;">
+      <div>Status: <span id="status">disconnected</span></div>
+      <div class="row">
+        <button id="connect">Connect</button>
+        <button id="mic" class="secondary" disabled>Enable mic</button>
+        <button id="disconnect" class="secondary" disabled>Disconnect</button>
+      </div>
+    </div>
+    <div style="margin-top:12px; font-size:13px; color:#9aa4c7;">
+      Room: <code id="roomName">-</code> Â· Identity: <code id="ident">-</code> Â· Server: <code id="serverUrl">-</code>
+    </div>
+    <div class="note" id="note"></div>
+  </div>
+
+  <div class="card">
+    <div style="font-weight:700; margin-bottom:6px;">Participants</div>
+    <ul id="participants"><li>none yet</li></ul>
+  </div>
+
+  <div class="card">
+    <div style="font-weight:700; margin-bottom:6px;">Agent audio</div>
+    <div id="audio"></div>
+    <div class="sub" style="margin:6px 0 0;">Remote audio tracks attach here. Allow autoplay if prompted.</div>
+  </div>
+
+  <div class="card">
+    <div style="font-weight:700; margin-bottom:6px;">Type instead (mic fallback)</div>
+    <div class="row">
+      <input id="text" placeholder="Type a message to the agent..." autocomplete="off"
+             style="flex:1; min-width:240px; background:#0a0f22; color:#e8ecff; border:1px solid #2a3358; border-radius:9px; padding:10px 12px; font-size:14px;" />
+      <button id="send" disabled>Send</button>
+    </div>
+    <div class="sub" style="margin:8px 0 0;">Use this if the browser blocks microphone access. Typed turns still run through the words lane and safety policy.</div>
+  </div>
+
+  <div class="card">
+    <div style="font-weight:700; margin-bottom:6px;">What the agent hears</div>
+    <div id="transcript" style="max-height:180px; overflow:auto; font-size:13px; line-height:1.5; color:#c8d0ee;">(spoken words will appear here)</div>
+  </div>
+
+  <div class="card">
+    <div style="font-weight:700; margin-bottom:6px;">Event log</div>
+    <pre id="log"></pre>
+  </div>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/livekit-client@2/dist/livekit-client.umd.min.js"></script>
+<script>
+  const params = new URLSearchParams(location.search);
+  const suffix = Math.random().toString(36).slice(2, 8);
+  // One room per opened page keeps two callers (laptop + phone) apart: RoomIO
+  // binds an agent session to a single caller, so a shared room would make the
+  // second caller look ignored.
+  const ROOM = (params.get("room") || `demo-${suffix}`).slice(0, 64);
+  const IDENTITY = (params.get("identity") || `caller-${suffix}`).slice(0, 64);
+  let TOKEN = "";
+  let LIVEKIT_URL = "wss://calling-agent-demo-i3i5ml20.livekit.cloud";
+  const statusEl = document.getElementById("status");
+  const logEl = document.getElementById("log");
+  const listEl = document.getElementById("participants");
+  const audioEl = document.getElementById("audio");
+  const connectBtn = document.getElementById("connect");
+  const micBtn = document.getElementById("mic");
+  const disconnectBtn = document.getElementById("disconnect");
+  const noteEl = document.getElementById("note");
+  const textEl = document.getElementById("text");
+  const sendBtn = document.getElementById("send");
+  const transcriptEl = document.getElementById("transcript");
+  const roomNameEl = document.getElementById("roomName");
+  const identEl = document.getElementById("ident");
+  const serverUrlEl = document.getElementById("serverUrl");
+
+  roomNameEl.textContent = ROOM;
+  identEl.textContent = IDENTITY;
+
+  async function fetchToken() {
+    const res = await fetch(
+      `/token?room=${encodeURIComponent(ROOM)}&identity=${encodeURIComponent(IDENTITY)}`,
+      { cache: "no-store" },
+    );
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new Error(`token request failed (${res.status}) ${detail}`.trim());
+    }
+    const data = await res.json();
+    TOKEN = data.token;
+    if (data.url) LIVEKIT_URL = data.url;
+    serverUrlEl.textContent = LIVEKIT_URL;
+  }
+
+  let room = null;
+  const known = new Map();
+
+  function log(line) {
+    const t = new Date().toLocaleTimeString();
+    logEl.textContent += `[${t}] ${line}\n`;
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  const transcriptLines = [];
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    })[c]);
+  }
+  function appendTranscript(who, text, final) {
+    if (!text) return;
+    if (transcriptEl.textContent.startsWith("(spoken")) transcriptEl.textContent = "";
+    const last = transcriptLines[transcriptLines.length - 1];
+    if (last && last.who === who && !last.final) {
+      last.text = text;
+      last.final = final;
+    } else {
+      transcriptLines.push({ who, text, final });
+    }
+    while (transcriptLines.length > 30) transcriptLines.shift();
+    transcriptEl.innerHTML = transcriptLines
+      .map((l) => `<div><b>${l.who}:</b> ${escapeHtml(l.text)}</div>`)
+      .join("");
+    transcriptEl.scrollTop = transcriptEl.scrollHeight;
+  }
+
+  function setStatus(text, cls) {
+    statusEl.textContent = text;
+    statusEl.className = cls || "";
+  }
+
+  function upsert(identity, name, kind, left) {
+    known.set(identity, { identity, name, kind, left });
+    renderParticipants();
+  }
+
+  function renderParticipants() {
+    listEl.innerHTML = "";
+    if (!known.size) { listEl.innerHTML = "<li>none yet</li>"; return; }
+    for (const p of known.values()) {
+      const li = document.createElement("li");
+      const isAgent = p.kind && p.kind !== 0;
+      li.textContent = `${p.identity}${p.name ? " (" + p.name + ")" : ""}`;
+      const b = document.createElement("span");
+      b.className = "badge " + (p.left ? "left" : isAgent ? "agent" : "caller");
+      b.textContent = p.left ? "left" : isAgent ? "agent" : "caller";
+      li.appendChild(b);
+      listEl.appendChild(li);
+    }
+  }
+
+  function attachTrack(track, participant) {
+    if (track.kind !== "audio") return;
+    const el = track.attach();
+    el.autoplay = true;
+    el.controls = true;
+    el.style.width = "100%";
+    audioEl.appendChild(el);
+    log(`audio track from ${participant.identity}`);
+  }
+
+  async function connect() {
+    connectBtn.disabled = true;
+    setStatus("connectingâ€¦", "warn");
+    try {
+      room = new LivekitClient.Room({ adaptiveStream: true, dynacast: true });
+      room
+        .on(LivekitClient.RoomEvent.Connected, () => {
+          const lp = room.localParticipant;
+          upsert(lp.identity, lp.name, lp.kind || 0, false);
+          setStatus("connected", "ok");
+          log(`connected to ${room.name}`);
+          disconnectBtn.disabled = false;
+          micBtn.disabled = false;
+          sendBtn.disabled = false;
+        })
+        .on(LivekitClient.RoomEvent.Disconnected, () => {
+          setStatus("disconnected", "bad");
+          connectBtn.disabled = false;
+          micBtn.disabled = true;
+          disconnectBtn.disabled = true;
+          sendBtn.disabled = true;
+          log("disconnected");
+        })
+        .on(LivekitClient.RoomEvent.ParticipantConnected, (p) => {
+          upsert(p.identity, p.name, p.kind, false);
+          log(`participant joined: ${p.identity}${p.kind ? " (agent)" : ""}`);
+        })
+        .on(LivekitClient.RoomEvent.ParticipantDisconnected, (p) => {
+          const prev = known.get(p.identity) || { identity: p.identity, name: p.name, kind: p.kind };
+          upsert(prev.identity, prev.name, prev.kind, true);
+          log(`participant left: ${p.identity}`);
+        })
+        .on(LivekitClient.RoomEvent.TrackSubscribed, (track, pub, p) => attachTrack(track, p))
+        .on(LivekitClient.RoomEvent.TrackUnsubscribed, (track) => track.detach())
+        .on(LivekitClient.RoomEvent.TranscriptionReceived, (segments, p) => {
+          const isYou = p && room.localParticipant && p.identity === room.localParticipant.identity;
+          const who = isYou ? "You" : "Agent";
+          for (const seg of segments || []) {
+            appendTranscript(who, seg.text, Boolean(seg.final));
+          }
+        });
+
+      if (!TOKEN) await fetchToken();
+      await room.connect(LIVEKIT_URL, TOKEN);
+      noteEl.textContent = "Connected through LiveKit Cloud. STT, LLM and TTS are served by LiveKit inference using this project's credentials.";
+    } catch (err) {
+      console.error(err);
+      setStatus("error", "bad");
+      log("error: " + (err && err.message ? err.message : String(err)));
+      connectBtn.disabled = false;
+    }
+  }
+
+  async function enableMic() {
+    try {
+      await room.localParticipant.setMicrophoneEnabled(true);
+      micBtn.disabled = true;
+      log("microphone enabled");
+    } catch (err) {
+      log("microphone unavailable: " + (err && err.message ? err.message : String(err)));
+      micBtn.textContent = "Mic blocked";
+    }
+  }
+
+  async function sendText() {
+    const text = (textEl.value || "").trim();
+    if (!text || !room) return;
+    try {
+      const payload = new TextEncoder().encode(text);
+      await room.localParticipant.publishData(payload, { topic: "calling.chat", reliable: true });
+      log(`sent text: ${text}`);
+      textEl.value = "";
+    } catch (err) {
+      log("send failed: " + (err && err.message ? err.message : String(err)));
+    }
+  }
+
+  async function disconnect() {
+    if (room) await room.disconnect();
+    room = null;
+    known.clear();
+    audioEl.innerHTML = "";
+    renderParticipants();
+  }
+
+  connectBtn.addEventListener("click", connect);
+  micBtn.addEventListener("click", enableMic);
+  disconnectBtn.addEventListener("click", disconnect);
+  sendBtn.addEventListener("click", sendText);
+  textEl.addEventListener("keydown", (e) => { if (e.key === "Enter") sendText(); });
+
+  // Automated testing convenience: index.html?auto=1 connects and turns on the mic.
+  if (new URLSearchParams(location.search).get("auto") === "1") {
+    (async () => {
+      await connect();
+      await enableMic();
+    })();
+  }
+
+  log("ready");
+</script>
+</body>
+</html>

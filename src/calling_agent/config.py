@@ -1,0 +1,195 @@
+"""Production configuration for the Global + Indian Multilingual Calling Agent.
+
+Loads environment variables and provides typed, validated settings for
+LiveKit, STT/LLM/TTS/VAD plugins, global SIP/PSTN routing, paralinguistic
+affect detection, and DPDP/GDPR-compliant durable event storage.
+"""
+
+from __future__ import annotations
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+SUPPORTED_LANGUAGES: tuple[str, ...] = (
+    "en",
+    "en-IN",
+    "hi",  # Hindi
+    "kn",  # Kannada
+    "ta",  # Tamil
+    "te",  # Telugu
+    "ml",  # Malayalam
+    "mr",  # Marathi
+    "bn",  # Bengali
+    "gu",  # Gujarati
+    "pa",  # Punjabi
+    "es",  # Spanish
+    "fr",  # French
+    "de",  # German
+    "ar",  # Arabic
+)
+
+
+class LiveKitSettings(BaseSettings):
+    """LiveKit Cloud / self-hosted connection settings."""
+
+    url: str = Field(..., description="LiveKit WebSocket URL (wss://...)")
+    api_key: str = Field(..., description="LiveKit API key")
+    api_secret: str = Field(..., description="LiveKit API secret")
+
+    model_config = SettingsConfigDict(
+        env_prefix="LIVEKIT_", env_file=".env", env_file_encoding="utf-8", extra="ignore"
+    )
+
+
+class LLMProviderSettings(BaseSettings):
+    """LLM (OpenAI / declared API) provider settings."""
+
+    api_key: str = Field("", description="OpenAI API key")
+    model: str = Field("gpt-4o-mini", description="LLM model name")
+
+    model_config = SettingsConfigDict(
+        env_prefix="OPENAI_", env_file=".env", env_file_encoding="utf-8", extra="ignore"
+    )
+
+
+# Backwards-compatible alias
+LLMProvierSettings = LLMProviderSettings
+
+
+class STTProviderSettings(BaseSettings):
+    """STT (Deepgram / Indic faster-whisper) provider settings."""
+
+    api_key: str = Field("", description="Deepgram API key")
+    model: str = Field("nova-3", description="Deepgram model (e.g. nova-3, nova-2)")
+    language: str = Field(
+        "multi",
+        description="BCP-47 language or 'multi' for automatic global + Indic detection",
+    )
+
+    model_config = SettingsConfigDict(
+        env_prefix="DEEPGRAM_", env_file=".env", env_file_encoding="utf-8", extra="ignore"
+    )
+
+
+class TTSProviderSettings(BaseSettings):
+    """TTS (Cartesia / Indic multilingual) provider settings."""
+
+    api_key: str = Field("", description="Cartesia API key")
+    model: str = Field("sonic-2", description="Cartesia multilingual TTS model")
+    language: str = Field("en", description="Default TTS language code (en, hi, etc.)")
+    voice_id: str | None = Field(None, description="Optional Cartesia voice UUID")
+
+    model_config = SettingsConfigDict(
+        env_prefix="CARTESIA_", env_file=".env", env_file_encoding="utf-8", extra="ignore"
+    )
+
+
+class SIPProviderSettings(BaseSettings):
+    """Global SIP / PSTN phone trunk settings (Twilio, Vonage, Telnyx, Exotel, etc.)."""
+
+    trunk_id: str | None = Field(None, description="LiveKit SIP trunk ID")
+    address: str | None = Field(
+        None, description="Carrier SIP termination host, e.g. sip.telnyx.com"
+    )
+    transport: str = Field("tls", description="SIP transport: auto | udp | tcp | tls")
+    destination_country: str = Field(
+        "", description="Destination country hint for the carrier, e.g. IN"
+    )
+    handoff_number: str | None = Field(
+        None, description="Human specialist E.164 number for distress handoff"
+    )
+    auth_username: str | None = Field(None, description="SIP auth username")
+    auth_password: str | None = Field(None, description="SIP auth password")
+    outbound_proxy: str | None = Field(None, description="SIP outbound proxy")
+    agent_phone_number: str | None = Field(
+        None, description="Agent caller-ID phone number in E.164 format"
+    )
+
+    model_config = SettingsConfigDict(
+        env_prefix="SIP_", env_file=".env", env_file_encoding="utf-8", extra="ignore"
+    )
+
+
+class AffectSettings(BaseSettings):
+    """Paralinguistic affect, safety latching, and turn-taking settings."""
+
+    model_name: str = Field("WavLM-base+ + eGeMAPS", description="Acoustic affect model")
+    latency_budget_ms: int = Field(500, description="Max CPU budget per affect update (ms)")
+    distress_threshold: float = Field(0.70, description="Threshold to latch distress")
+    silence_default_s: float = Field(0.7, description="Default end-of-turn silence (s)")
+    silence_distress_s: float = Field(1.8, description="Extended silence when distressed (s)")
+    barge_in_stop_ms: int = Field(200, description="Max TTS stop latency on barge-in (ms)")
+    store_raw_audio: bool = Field(
+        False,
+        description="Raw audio off by default (DPDP Act 2023 / GDPR); requires explicit consent",
+    )
+
+    model_config = SettingsConfigDict(
+        env_prefix="AFFECT_", env_file=".env", env_file_encoding="utf-8", extra="ignore"
+    )
+
+
+class StorageSettings(BaseSettings):
+    """Durable REA Evidence Store & retention settings."""
+
+    event_store_dir: str = Field(
+        "evidence_store", description="Local append-only JSONL evidence directory"
+    )
+    postgres_dsn: str | None = Field(
+        None, description="Optional PostgreSQL DSN for production event persistence"
+    )
+    retention_days: int = Field(90, description="Automatic retention window in days")
+
+    model_config = SettingsConfigDict(
+        env_prefix="STORAGE_", env_file=".env", env_file_encoding="utf-8", extra="ignore"
+    )
+
+
+class AgentSettings(BaseSettings):
+    """Agent behavior and metadata settings."""
+
+    name: str = Field("Voice-Aware Collections Assistant", description="Agent display name")
+    default_language: str = Field("en", description="Default conversation language")
+    instructions: str = Field(
+        "You are a polite, empathetic AI debt collections assistant supporting "
+        "global and Indian languages (English, Hindi, Kannada, Tamil, Telugu, "
+        "Marathi, Bengali, Gujarati). Reply in the borrower's language. "
+        "Disclose that you are an AI at the start of the call, never use "
+        "pressure wording, cite only approved policy clauses, and immediately "
+        "offer a human handoff if the borrower is distressed or asks for one. "
+        "Never invent balances or account figures; when verified account data is "
+        "unavailable, say you will share a written statement or connect a specialist.",
+        description="System instructions for the agent",
+    )
+    log_level: str = Field("info", description="Logging level")
+    use_livekit_inference: bool = Field(
+        False,
+        description=(
+            "Route STT/LLM/TTS through LiveKit Cloud inference instead of "
+            "per-provider API keys (uses the project's LIVEKIT_* credentials)"
+        ),
+    )
+
+    model_config = SettingsConfigDict(
+        env_prefix="AGENT_", env_file=".env", env_file_encoding="utf-8", extra="ignore"
+    )
+
+
+class Settings(BaseSettings):
+    """Aggregate settings for the calling agent."""
+
+    livekit: LiveKitSettings = Field(default_factory=LiveKitSettings)  # type: ignore[arg-type]
+    llm: LLMProviderSettings = Field(default_factory=LLMProviderSettings)  # type: ignore[arg-type]
+    stt: STTProviderSettings = Field(default_factory=STTProviderSettings)  # type: ignore[arg-type]
+    tts: TTSProviderSettings = Field(default_factory=TTSProviderSettings)  # type: ignore[arg-type]
+    sip: SIPProviderSettings = Field(default_factory=SIPProviderSettings)
+    affect: AffectSettings = Field(default_factory=AffectSettings)
+    storage: StorageSettings = Field(default_factory=StorageSettings)
+    agent: AgentSettings = Field(default_factory=AgentSettings)
+
+    # Nested provider settings keep their own prefixes (LIVEKIT_, OPENAI_, ...).
+    # The CALLING_ root prefix stops unrelated env vars such as a bare `AGENT`
+    # from being parsed as this model's `agent` field.
+    model_config = SettingsConfigDict(
+        env_prefix="CALLING_", env_file=".env", env_file_encoding="utf-8", extra="ignore"
+    )

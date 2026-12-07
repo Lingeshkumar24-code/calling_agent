@@ -1,0 +1,74 @@
+flowchart TB
+    %% ========== STYLES ==========
+    classDef infra fill:#f3f4f6,stroke:#4b5563,stroke-width:1.6px,color:#111827
+    classDef perception fill:#ede9fe,stroke:#6d28d9,stroke-width:1.8px,color:#111827
+    classDef decision fill:#ccfbf1,stroke:#0f766e,stroke-width:1.8px,color:#111827
+    classDef safety fill:#fef3c7,stroke:#b45309,stroke-width:2.2px,color:#111827
+
+    %% ========== INGRESS & BUS ==========
+    IG["Ingress & Consent Gateway<br/>LiveKit SIP / WebRTC · 8 kHz · AI disclosure & DPDP consent"]:::infra
+    SB["Stream Bus (REA Evidence)<br/>Per-call, ordered, replayable"]:::infra
+    IG --> SB
+
+    %% ========== TWO LANES (CONTENT-INVARIANT) ==========
+    subgraph LEFT["Left Lane — Words (VAD → ASR → NLP)"]
+        direction TB
+        VAD["VAD & Endpointing<br/>Silero VAD · 0.7s default / 1.8s distress"]:::perception
+        ASR["Streaming ASR<br/>Deepgram / faster-whisper · Indic"]:::perception
+        NLP["NLP Analysis<br/>Language ID · intent · hardship · PTP · human req"]:::perception
+        VAD --> ASR --> NLP
+    end
+
+    subgraph RIGHT["Right Lane — Voice / Paralinguistics (Audio-Only, ≤500 ms)"]
+        direction TB
+        AFF["Acoustic Affect Model<br/>WavLM-base+ + eGeMAPS (no words leak)"]:::perception
+        SMO["Smoothing & Uncertainty<br/>Per-call baseline · EMA · entropy"]:::perception
+        SAF["Safety Engine (Latched)<br/>continue · slow down · restructure · hand off"]:::safety
+        AFF --> SMO --> SAF
+    end
+
+    SB --> VAD
+    SB --> AFF
+    NLP -->|"human req / hardship"| SAF
+
+    %% ========== MEETING POINT ==========
+    DM["Dialogue Manager (Meeting Point)<br/>Combines NLP + Safety + turn state"]:::decision
+    NLP --> DM
+    SAF --> DM
+
+    %% ========== GROUNDED RAG & HANDOFF ==========
+    subgraph POLICY["Grounded Policy RAG & Handoff"]
+        direction LR
+        RAG["Hybrid RAG Search<br/>BM25 + dense + rerank"]:::decision
+        KB["Policy KB<br/>Versioned clauses"]:::infra
+        HC["Human Console<br/>Handoff & live takeover"]:::infra
+        KB --> RAG
+    end
+
+    DM --> RAG
+    DM -->|"distress latched / human req"| HC
+
+    %% ========== REPLY & FLOOR CONTROL ==========
+    subgraph REPLY["Guarded Reply & Speech"]
+        direction LR
+        LLM["Reply LLM<br/>Grounded & cited (or abstain)"]:::decision
+        GRD["Reply Guardrail<br/>No pressure wording · citation check"]:::decision
+        TTS["Speech Synthesis<br/>Cartesia / Indic TTS (streamed)"]:::decision
+        LLM --> GRD --> TTS
+    end
+
+    RAG --> LLM
+    FC["Floor Controller<br/>Barge-in stops TTS ≤200 ms"]:::decision
+    TTS --> FC
+    FC -->|"streamed audio out"| IG
+
+    %% ========== REA EVIDENCE & POST-CALL ==========
+    subgraph EVIDENCE["REA Evidence Store & Post-Call Report"]
+        direction LR
+        ES["Event Store<br/>All stages write · raw audio off by default"]:::infra
+        RG["Report Generator<br/>Affect timeline · PTP vocal confidence · audit"]:::infra
+        RA["Report Archive<br/>PDF · JSON · dashboard"]:::infra
+        ES --> RG --> RA
+    end
+
+    SB -->|"ordered events"| ES

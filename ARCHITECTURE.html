@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Voice-Aware Collections Assistant — Architecture</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; margin: 2rem; background: #f8fafc; }
+  h1 { color: #0f172a; margin-bottom: 0.5rem; }
+  .subtitle { color: #475569; margin-bottom: 2rem; }
+  .diagram { background: white; padding: 2rem; border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.08); text-align: center; }
+  .diagram img { max-width: 100%; height: auto; border: 1px solid #e2e8f0; border-radius: 8px; }
+  .note { margin-top: 2rem; color: #64748b; font-size: 0.9rem; }
+  .files { margin-top: 1rem; color: #64748b; font-size: 0.85rem; }
+</style>
+</head>
+<body>
+<h1>Voice-Aware Collections Assistant — LiveKit + REA Architecture</h1>
+<p class="subtitle">Problem 1: Paralinguistic State Detection from Voice &nbsp;|&nbsp; Two-Lane Content-Invariant Pipeline &nbsp;|&nbsp; REA: Investigate → Evidence → Reconstruct</p>
+<div class="diagram">
+  <img src="ARCHITECTURE.png" alt="Voice-Aware Collections Assistant Architecture" />
+</div>
+<p class="note"><strong>Two lanes, one meeting point:</strong> The Left Lane understands words (Silero VAD → Streaming ASR → NLP), while the Right Lane understands voice (WavLM-base+ + eGeMAPS → Smoothing → Latched Safety Engine) without any words leaking into the affect model. They meet only at the Dialogue Manager, which drives grounded Policy RAG, Reply Guardrail, TTS, and Floor Control while StreamBus records every stage for post-call REA audit reports.</p>
+<p class="files">Files: <code>ARCHITECTURE.png</code> &nbsp;|&nbsp; <code>ARCHITECTURE_DIAGRAM.pdf</code> &nbsp;|&nbsp; <code>ARCHITECTURE.mmd</code></p>
+</body>
+</html>
