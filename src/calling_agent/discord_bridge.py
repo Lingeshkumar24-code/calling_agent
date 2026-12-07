@@ -27,6 +27,8 @@ import argparse
 import asyncio
 import logging
 import os
+import socket
+import struct
 import sys
 import threading
 import time
@@ -128,15 +130,27 @@ def _to_discord_stereo(pcm: bytes, sample_rate: int, channels: int) -> bytes:
 
 async def run_bridge(channel_id: int | None = None, *, discover: bool = False) -> None:
     import discord
+    from discord.gateway import DiscordVoiceWebSocket
+    from discord.voice_state import VoiceConnectionState
     from discord.ext import voice_recv
     from livekit import api, rtc
+
+    _install_dave_transition_fix(DiscordVoiceWebSocket, VoiceConnectionState)
 
     load_dotenv()
     token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
     if not token:
         raise SystemExit("Set DISCORD_BOT_TOKEN first.")
+    if channel_id is None:
+        configured_channel = os.environ.get("DISCORD_VOICE_CHANNEL_ID", "").strip()
+        if configured_channel:
+            try:
+                channel_id = int(configured_channel)
+            except ValueError as exc:
+                raise SystemExit("DISCORD_VOICE_CHANNEL_ID must be a numeric Discord channel ID.") from exc
 
-    livekit = LiveKitSettings()
+    # Discovery only needs Discord, not LiveKit credentials.
+    livekit = None if discover else LiveKitSettings()
     # LiveKit only auto-dispatches an agent when a room is created, so every
     # bridge run gets its own room name; the Discord channel stays the same.
     room_name = f"discord-{channel_id or 'auto'}-{int(time.time())}"
@@ -150,17 +164,38 @@ async def run_bridge(channel_id: int | None = None, *, discover: bool = False) -
     loop = asyncio.get_running_loop()
 
     # LiveKit side
-    lk_room = rtc.Room()
-    audio_source = rtc.AudioSource(DISCORD_RATE, 1)
+    lk_room = rtc.Room() if not discover else None
+    audio_source = rtc.AudioSource(DISCORD_RATE, 1) if not discover else None
     output = LiveKitToDiscord()
+    caller_frames: asyncio.Queue[rtc.AudioFrame] = asyncio.Queue(maxsize=50)
+    caller_audio_task: asyncio.Task[None] | None = None
+
+    async def _capture_caller_frames() -> None:
+        assert audio_source is not None
+        failures = 0
+        while True:
+            frame = await caller_frames.get()
+            try:
+                await audio_source.capture_frame(frame)
+            except Exception as exc:
+                failures += 1
+                if failures == 1 or failures % 100 == 0:
+                    logger.warning("LiveKit audio capture failed (%d frames): %s", failures, exc)
 
     async def publish_mic() -> None:
+        assert lk_room is not None and audio_source is not None
         track = rtc.LocalAudioTrack.create_audio_track("discord-caller", audio_source)
         options = rtc.TrackPublishOptions()
         options.source = rtc.TrackSource.SOURCE_MICROPHONE
         await lk_room.local_participant.publish_track(track, options)
         state.published = True
         logger.info("published caller audio track into %s", room_name)
+
+    def _on_participant_connected(participant) -> None:
+        logger.info("LiveKit participant joined room %s: %s", room_name, participant.identity)
+
+    if lk_room is not None:
+        lk_room.on("participant_connected", _on_participant_connected)
 
     async def pump_agent_audio(track: rtc.Track) -> None:
         stream = rtc.AudioStream(track)
@@ -176,66 +211,52 @@ async def run_bridge(channel_id: int | None = None, *, discover: bool = False) -
                     len(output._buf),
                 )
 
-    @lk_room.on("track_subscribed")
-    def _on_subscribed(track, publication, participant) -> None:
-        if track.kind == rtc.TrackKind.KIND_AUDIO:
-            logger.info("agent audio from %s", participant.identity)
-            loop.create_task(pump_agent_audio(track))
+    if lk_room is not None:
+        @lk_room.on("track_subscribed")
+        def _on_subscribed(track, publication, participant) -> None:
+            if track.kind == rtc.TrackKind.KIND_AUDIO:
+                logger.info("agent audio from %s", participant.identity)
+                loop.create_task(pump_agent_audio(track))
 
     # Discord side
     class CallerSink(voice_recv.AudioSink):
         def __init__(self) -> None:
             super().__init__()
-            self._decoders: dict[int, discord.opus.Decoder] = {}
-            self._opus_errors = 0
-            self._dave_errors = 0
+            self._pcm_errors = 0
+            self._packets_seen = 0
 
         def wants_opus(self) -> bool:
-            return True
+            # The installed DAVE-aware voice-recv layer decrypts and decodes
+            # before calling this sink. Asking for Opus here would bypass its
+            # decoder and feed encrypted DAVE payloads to discord.opus.
+            return False
 
         def write(self, user, data) -> bool:
+            self._packets_seen += 1
+            pcm = getattr(data, "pcm", None)
+            opus_bytes = getattr(data, "opus", None)
+            if self._packets_seen == 1 or self._packets_seen % 250 == 0:
+                conn = getattr(voice, "_connection", None) if voice is not None else None
+                dave = getattr(conn, "dave_session", None) if conn is not None else None
+                logger.info(
+                    "Discord receive packet=%d user=%s pcm_bytes=%s opus_bytes=%s dave_epoch=%s dave_ready=%s",
+                    self._packets_seen,
+                    getattr(user, "display_name", user),
+                    len(pcm) if pcm else 0,
+                    len(opus_bytes) if opus_bytes else 0,
+                    getattr(dave, "epoch", None),
+                    getattr(dave, "ready", None),
+                )
             if user is None or user.bot:
                 return True
-            opus_bytes = getattr(data, "opus", None)
-            if not opus_bytes:
+            if not pcm:
                 return True
-            uid = getattr(user, "id", 0)
             conn = getattr(voice, "_connection", None) if voice is not None else None
             dave = getattr(conn, "dave_session", None) if conn is not None else None
-            if (
-                dave is not None
-                and getattr(conn, "dave_protocol_version", 0) > 0
-            ):
-                try:
-                    import davey
-
-                    opus_bytes = dave.decrypt(uid, davey.MediaType.audio, bytes(opus_bytes))
-                except Exception as exc:
-                    self._dave_errors += 1
-                    if self._dave_errors == 1 or self._dave_errors % 100 == 0:
-                        logger.warning(
-                            "dave.decrypt failed (%d total, uid=%s status=%s epoch=%s ready=%s): %s",
-                            self._dave_errors,
-                            uid,
-                            getattr(dave, "status", None),
-                            getattr(dave, "epoch", None),
-                            getattr(dave, "ready", None),
-                            exc,
-                        )
-            decoder = self._decoders.get(uid)
-            if decoder is None:
-                decoder = discord.opus.Decoder()
-                self._decoders[uid] = decoder
-            try:
-                pcm = decoder.decode(opus_bytes, fec=False)
-            except discord.opus.OpusError as exc:
-                self._opus_errors += 1
-                if self._opus_errors == 1 or self._opus_errors % 100 == 0:
-                    logger.warning(
-                        "dropped undecodable opus packet (%d total): %s",
-                        self._opus_errors,
-                        exc,
-                    )
+            if not isinstance(pcm, (bytes, bytearray, memoryview)):
+                self._pcm_errors += 1
+                if self._pcm_errors == 1 or self._pcm_errors % 100 == 0:
+                    logger.warning("voice receiver returned invalid PCM data (%d packets)", self._pcm_errors)
                 return True
             mono = _downmix_to_mono(pcm)
             if not mono:
@@ -260,12 +281,16 @@ async def run_bridge(channel_id: int | None = None, *, discover: bool = False) -
                 num_channels=1,
                 samples_per_channel=samples,
             )
-            fut = asyncio.run_coroutine_threadsafe(audio_source.capture_frame(frame), loop)
-            def _log_cap(f):
-                exc = f.exception()
-                if exc is not None:
-                    logger.warning("capture_frame failed: %s", exc)
-            fut.add_done_callback(_log_cap)
+
+            def _enqueue_frame() -> None:
+                if caller_frames.full():
+                    try:
+                        caller_frames.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                caller_frames.put_nowait(frame)
+
+            loop.call_soon_threadsafe(_enqueue_frame)
             return True
 
         def cleanup(self) -> None:
@@ -275,7 +300,7 @@ async def run_bridge(channel_id: int | None = None, *, discover: bool = False) -
 
     @client.event
     async def on_ready() -> None:
-        nonlocal voice
+        nonlocal voice, caller_audio_task
         logger.info("discord connected as %s", client.user)
 
         if discover:
@@ -290,6 +315,33 @@ async def run_bridge(channel_id: int | None = None, *, discover: bool = False) -
         channel = None
         if channel_id is not None:
             channel = client.get_channel(channel_id)
+            if channel is None:
+                try:
+                    channel = await client.fetch_channel(channel_id)
+                except discord.NotFound:
+                    logger.error("Discord channel %s does not exist or is not visible to this bot", channel_id)
+                    await client.close()
+                    return
+                except discord.Forbidden:
+                    logger.error("Bot cannot view channel %s; grant View Channel, Connect and Speak", channel_id)
+                    await client.close()
+                    return
+            if not isinstance(channel, discord.VoiceChannel):
+                logger.error("Discord channel %s is %s, expected a voice channel", channel_id, type(channel).__name__)
+                await client.close()
+                return
+            logger.info(
+                "voice channel members before bridge join: %s",
+                [
+                    (
+                        member.display_name,
+                        member.voice.self_mute if member.voice else None,
+                        member.voice.mute if member.voice else None,
+                        member.voice.self_deaf if member.voice else None,
+                    )
+                    for member in channel.members
+                ],
+            )
         if channel is None:
             # No id given: join wherever a human is already sitting.
             for guild in client.guilds:
@@ -308,12 +360,18 @@ async def run_bridge(channel_id: int | None = None, *, discover: bool = False) -
             await client.close()
             return
 
-        await lk_room.connect(livekit.url, _mint_token(livekit, room_name, "discord-bridge"))
-        await publish_mic()
-
+        assert lk_room is not None and audio_source is not None and livekit is not None
         voice = await channel.connect(
             cls=voice_recv.VoiceRecvClient, self_deaf=False, self_mute=False
         )
+        try:
+            await lk_room.connect(livekit.url, _mint_token(livekit, room_name, "discord-bridge"))
+            await publish_mic()
+            caller_audio_task = asyncio.create_task(_capture_caller_frames())
+        except Exception:
+            await voice.disconnect(force=True)
+            voice = None
+            raise
         voice.listen(CallerSink())
         voice.play(output)  # start transmitting the agent's audio
         conn = getattr(voice, "_connection", None)
@@ -324,26 +382,57 @@ async def run_bridge(channel_id: int | None = None, *, discover: bool = False) -
             voice.is_playing(),
             getattr(conn, "dave_protocol_version", None),
         )
+        logger.info(
+            "Discord bridge ready. LiveKit room=%s; agent worker must be running "
+            "and registered for dispatch. Speak in the voice channel to test.",
+            room_name,
+        )
 
-        async def _log_dave_after() -> None:
-            await asyncio.sleep(1.5)
-            d = getattr(conn, "dave_session", None)
-            if d is not None:
-                if not getattr(d, "ready", False) and hasattr(d, "execute_transition"):
-                    try:
-                        d.execute_transition(0)
-                    except Exception as exc:
-                        logger.warning("execute_transition(0) failed: %s", exc)
+        async def _monitor_dave() -> None:
+            last_state = None
+            while voice is not None and voice.is_connected():
+                d = getattr(conn, "dave_session", None)
+                if d is not None:
+                    users = d.get_user_ids() if hasattr(d, "get_user_ids") else []
+                    state = (
+                        getattr(d, "status", None),
+                        getattr(d, "epoch", None),
+                        getattr(d, "ready", None),
+                        tuple(users),
+                    )
+                    if state != last_state:
+                        logger.info(
+                            "dave state: status=%s epoch=%s ready=%s can_encrypt=%s users=%s",
+                            state[0],
+                            state[1],
+                            state[2],
+                            getattr(d, "can_encrypt", None),
+                            users,
+                        )
+                        last_state = state
+
+                    if getattr(d, "ready", False):
+                        return
+                await asyncio.sleep(2)
+
+        loop.create_task(_monitor_dave())
+
+        async def _monitor_receive() -> None:
+            while voice is not None and voice.is_connected():
+                await asyncio.sleep(10)
+                reader = getattr(voice, "_reader", None)
+                sink = getattr(reader, "sink", None)
+                receiver_health = reader.health() if reader is not None and hasattr(reader, "health") else None
                 logger.info(
-                    "dave state: status=%s epoch=%s ready=%s can_encrypt=%s users=%s",
-                    getattr(d, "status", None),
-                    getattr(d, "epoch", None),
-                    getattr(d, "ready", None),
-                    getattr(d, "can_encrypt", None),
-                    d.get_user_ids() if hasattr(d, "get_user_ids") else None,
+                    "Discord receive health: connected=%s listening=%s caller_frames=%d sink_packets=%s receiver=%s",
+                    voice.is_connected(),
+                    voice.is_listening(),
+                    state.frames_in,
+                    getattr(sink, "_packets_seen", None),
+                    receiver_health,
                 )
 
-        loop.create_task(_log_dave_after())
+        loop.create_task(_monitor_receive())
 
     try:
         await client.start(token)
@@ -355,10 +444,89 @@ async def run_bridge(channel_id: int | None = None, *, discover: bool = False) -
             except Exception:
                 pass
         output.cleanup()
+        if caller_audio_task is not None:
+            caller_audio_task.cancel()
+            try:
+                await caller_audio_task
+            except asyncio.CancelledError:
+                pass
+        if lk_room is not None:
+            try:
+                await lk_room.disconnect()
+            except Exception:
+                pass
+        await client.close()
+
+
+def _install_dave_transition_fix(websocket_type, connection_type) -> None:
+    """Complete DAVE MLS transitions that discord.py currently leaves pending."""
+    if getattr(websocket_type, "_calling_agent_dave_fix", False):
+        return
+
+    original_binary = websocket_type.received_binary_message
+    original_execute = connection_type._execute_transition
+    prepared_transitions: set[tuple[int, int]] = set()
+
+    async def received_binary_message(self, msg: bytes) -> None:
+        if len(msg) < 5 or self._connection.dave_session is None:
+            await original_binary(self, msg)
+            return
+
+        opcode = msg[2]
+        if opcode not in (self.MLS_ANNOUNCE_COMMIT_TRANSITION, self.MLS_WELCOME):
+            await original_binary(self, msg)
+            return
+
+        self.seq_ack = struct.unpack_from(">H", msg, 0)[0]
+        state = self._connection
+        session = state.dave_session
+        transition_id = struct.unpack_from(">H", msg, 3)[0]
         try:
-            await lk_room.disconnect()
+            if opcode == self.MLS_ANNOUNCE_COMMIT_TRANSITION:
+                should_prepare = session.process_commit(msg[5:])
+                if should_prepare is False:
+                    return
+            else:
+                session.process_welcome(msg[5:])
+
+            session.prepare_transition(transition_id, state.dave_protocol_version)
+            prepared_transitions.add((id(session), transition_id))
+            if transition_id == 0:
+                session.execute_transition(transition_id)
+                prepared_transitions.discard((id(session), transition_id))
+                logger.info(
+                    "DAVE initial transition applied: epoch=%s ready=%s can_encrypt=%s",
+                    session.epoch,
+                    session.ready,
+                    session.can_encrypt,
+                )
+            else:
+                state.dave_pending_transitions[transition_id] = state.dave_protocol_version
+                await self.send_transition_ready(transition_id)
         except Exception:
-            pass
+            await state._recover_from_invalid_commit(transition_id)
+
+    async def execute_transition(self, transition_id: int) -> None:
+        await original_execute(self, transition_id)
+        session = self.dave_session
+        if session is not None:
+            key = (id(session), transition_id)
+            if key not in prepared_transitions:
+                session.prepare_transition(transition_id, self.dave_protocol_version)
+            executed = session.execute_transition(transition_id)
+            prepared_transitions.discard(key)
+            logger.info(
+                "DAVE transition %s executed=%s epoch=%s ready=%s can_encrypt=%s",
+                transition_id,
+                executed,
+                session.epoch,
+                session.ready,
+                session.can_encrypt,
+            )
+
+    websocket_type.received_binary_message = received_binary_message
+    connection_type._execute_transition = execute_transition
+    websocket_type._calling_agent_dave_fix = True
 
 
 def _mint_token(settings: LiveKitSettings, room: str, identity: str) -> str:
@@ -399,6 +567,26 @@ def main(argv: list[str] | None = None) -> int:
         asyncio.run(run_bridge(args.channel, discover=args.discover))
     except KeyboardInterrupt:
         return 130
+    except socket.gaierror as exc:
+        logging.getLogger("calling_agent.discord_bridge").error(
+            "DNS lookup failed while connecting to Discord (%s). Check internet "
+            "access/DNS, then retry; the bot cannot connect or list channels offline.",
+            exc,
+        )
+        return 2
+    except (discord.LoginFailure, discord.PrivilegedIntentsRequired) as exc:
+        logging.getLogger("calling_agent.discord_bridge").error(
+            "Discord rejected the bot login/intents (%s). Check DISCORD_BOT_TOKEN "
+            "and enable the required Server Members intent only if your bot needs it.",
+            exc,
+        )
+        return 2
+    except (OSError, discord.DiscordException) as exc:
+        logging.getLogger("calling_agent.discord_bridge").error(
+            "Discord connection failed (%s). Check outbound network/DNS access to "
+            "discord.com:443 and confirm the bot is online in your server.", exc
+        )
+        return 2
     return 0
 
 

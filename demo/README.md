@@ -57,17 +57,35 @@ Then check `evidence_store/<job>.jsonl` for `ingress_gateway.room_name` and a
 A bot joins a voice channel, publishes your audio into LiveKit, and plays the
 agent's TTS back into the channel. No carrier, no phone number.
 
-1. Create an app at https://discord.com/developers/applications, copy the **Bot
+1. Install the project with Discord voice support (`pip install -e '.[discord]'`).
+   The optional dependencies include a pinned DAVE-aware voice receiver, which
+   is required for encrypted Discord voice channels.
+2. Create an app at https://discord.com/developers/applications, copy the **Bot
    token** and the **Client ID**.
-2. Invite it with Connect + Speak + View Channel:
+3. Invite it with Connect + Speak + View Channel:
    `https://discord.com/oauth2/authorize?client_id=<CLIENT_ID>&scope=bot&permissions=3146752`
-3. Join a voice channel, then:
+4. In one terminal, start the LiveKit agent worker. This step is required; the
+   Discord bridge only forwards audio and does not start the agent:
+
+```bash
+AGENT_USE_LIVEKIT_INFERENCE=true python -m calling_agent.entrypoint start
+```
+
+5. Join a Discord voice channel, then in another terminal run:
 
 ```bash
 DISCORD_BOT_TOKEN=... LIVEKIT_URL=... LIVEKIT_API_KEY=... LIVEKIT_API_SECRET=... \
   python -m calling_agent.discord_bridge --discover     # list channels
   python -m calling_agent.discord_bridge --channel 123 # or omit to auto-join
 ```
+
+On Windows PowerShell, set the values in `.env` (including `DISCORD_BOT_TOKEN`
+and optionally `DISCORD_VOICE_CHANNEL_ID`) and run
+`python -m calling_agent.discord_bridge --discover`, then start the bridge with
+`python -m calling_agent.discord_bridge` or pass `--channel <id>`. The bot
+must be invited to the server and have View Channel, Connect, and Speak
+permissions. If Discord shows the bot online but no channels are listed, verify
+it is in the expected server and that it can view the voice channel.
 
 Audio path: Discord 48 kHz stereo -> mono -> LiveKit 48 kHz -> agent
 (24 kHz mono out) -> 48 kHz stereo -> Discord. Raw PCM throughout, so ffmpeg is
