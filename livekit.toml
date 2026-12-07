@@ -1,0 +1,5 @@
+[project]
+  subdomain = "calling-agent-demo-i3i5ml20"
+
+[agent]
+  id = "CA_aBTQwtCbGb2n"
