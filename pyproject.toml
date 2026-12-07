@@ -14,7 +14,7 @@ keywords = ["livekit", "voice-agent", "sip", "calling-agent", "stt", "llm", "tts
 
 dependencies = [
     "livekit>=1.0.0,<2.0.0",
-    "livekit-agents>=1.0.0,<2.0.0",
+    "livekit-agents>=1.2.0,<2.0.0",
     "livekit-plugins-openai>=0.10.0",
     "livekit-plugins-deepgram>=0.10.0",
     "livekit-plugins-cartesia>=0.10.0",
