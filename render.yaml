@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: calling-agent-discord-dashboard
+    runtime: python
+    plan: free
+    region: singapore
+    numInstances: 1
+    autoDeploy: true
+    buildCommand: pip install ".[discord,dashboard]"
+    startCommand: uvicorn calling_agent.dashboard:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.4
+      - key: DISCORD_BOT_TOKEN
+        sync: false
+      - key: DISCORD_VOICE_CHANNEL_ID
+        sync: false
+      - key: LIVEKIT_URL
+        sync: false
+      - key: LIVEKIT_API_KEY
+        sync: false
+      - key: LIVEKIT_API_SECRET
+        sync: false
+      - key: DASHBOARD_PASSWORD
+        sync: false

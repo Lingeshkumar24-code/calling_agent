@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#10131b">
+  <title>Calling Agent · Discord</title>
+  <style>
+    :root { color-scheme: dark; --bg:#10131b; --panel:#191e29; --line:#2a3342; --muted:#9ca9bd; --ink:#f4f7fb; --mint:#63e6be; --red:#ff7583; }
+    * { box-sizing:border-box; }
+    body { margin:0; min-height:100vh; background:radial-gradient(ellipse at 50% -20%,#233044 0,transparent 58%),var(--bg); color:var(--ink); font:16px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
+    .wrap { width:min(760px,calc(100% - 32px)); margin:0 auto; padding:54px 0 40px; }
+    header { display:flex; align-items:center; gap:14px; margin-bottom:30px; }
+    .logo { display:grid; place-items:center; width:46px;height:46px;border:1px solid #3d5060;border-radius:15px;background:#172a30;color:var(--mint);font-size:22px; }
+    h1 { margin:0; font-size:22px; letter-spacing:-.03em; }
+    .subtitle { margin:2px 0 0;color:var(--muted);font-size:14px; }
+    .card { background:color-mix(in srgb,var(--panel) 95%,transparent); border:1px solid var(--line); border-radius:20px; padding:26px; box-shadow:0 18px 70px #0003; }
+    .hidden { display:none!important; }
+    .login-card { max-width:430px; margin:42px auto; }
+    h2 { margin:0 0 8px;font-size:20px;letter-spacing:-.02em; }
+    p { color:var(--muted);margin:0 0 18px; }
+    label { display:block;margin:18px 0 7px;font-size:13px;color:#c7d1df; }
+    input { width:100%;height:48px;border-radius:11px;border:1px solid #354153;background:#10151e;padding:0 13px;color:var(--ink);font:inherit;outline:none; }
+    input:focus { border-color:var(--mint);box-shadow:0 0 0 3px #63e6be20; }
+    button { border:0;border-radius:11px;padding:12px 18px;font-family:inherit;font-size:15px;font-weight:600;cursor:pointer;transition:transform .12s,filter .12s; }
+    button:hover { filter:brightness(1.08);transform:translateY(-1px); }
+    button:disabled { opacity:.55;cursor:wait;transform:none; }
+    .primary { color:#09231b;background:var(--mint); }
+    .secondary { color:#dbe4ef;background:#273142;border:1px solid #3b475b; }
+    .danger { color:#ffe4e7;background:#48232d;border:1px solid #733644; }
+    .wide { width:100%;margin-top:14px; }
+    .topline { display:flex;align-items:flex-start;justify-content:space-between;gap:16px; }
+    .status { display:inline-flex;align-items:center;gap:9px;color:#d4ddea;font-size:14px;font-weight:650; }
+    .dot { width:10px;height:10px;border-radius:50%;background:#768397;box-shadow:0 0 0 4px #76839720; }
+    .dot.connected { background:var(--mint);box-shadow:0 0 0 4px #63e6be20; }
+    .dot.error { background:var(--red);box-shadow:0 0 0 4px #ff758320; }
+    .channel { color:var(--muted);font-size:13px;text-align:right; }
+    .rule { height:1px;background:var(--line);margin:22px 0; }
+    .actions { display:flex;gap:12px; }
+    .actions button { flex:1;min-height:48px; }
+    .detail { min-height:25px;margin:14px 0 0;color:#c3cede;font-size:14px; }
+    .hint { display:flex;gap:12px;align-items:flex-start;margin-top:20px;padding:14px 15px;border:1px solid #344153;border-radius:13px;background:#141a24;color:var(--muted);font-size:13px; }
+    .hint strong { color:#e6edf6; }
+    .footer { display:flex;justify-content:space-between;align-items:center;margin-top:17px;color:#718096;font-size:12px; }
+    .link-button { padding:6px 10px;background:transparent;color:#adb9c9;font-size:13px; }
+    .error { color:#ff9ca6!important; }
+    @media(max-width:560px) { .wrap{padding-top:28px}.card{padding:20px}.topline{display:block}.channel{text-align:left;margin-top:10px}.actions{flex-direction:column} }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header>
+      <div class="logo" aria-hidden="true">◖</div>
+      <div><h1>Calling Agent</h1><div class="subtitle">Discord voice control</div></div>
+    </header>
+
+    <section id="login" class="card login-card hidden">
+      <h2>Sign in to your dashboard</h2>
+      <p>Use the dashboard password set in your Render service settings.</p>
+      <form id="login-form">
+        <label for="password">Dashboard password</label>
+        <input id="password" type="password" autocomplete="current-password" required>
+        <button id="login-button" class="primary wide" type="submit">Continue</button>
+      </form>
+      <p id="login-error" class="detail error" role="alert"></p>
+    </section>
+
+    <section id="dashboard" class="card hidden">
+      <div class="topline">
+        <div><h2>Discord connection</h2><div id="connection-status" class="status"><span class="dot"></span><span>Checking…</span></div></div>
+        <div id="channel" class="channel">Voice channel not set</div>
+      </div>
+      <div class="rule"></div>
+      <div class="actions">
+        <button id="start" class="primary" type="button">▶ &nbsp;Start Discord</button>
+        <button id="stop" class="danger" type="button">■ &nbsp;Stop</button>
+      </div>
+      <div id="detail" class="detail" aria-live="polite">The bot is stopped.</div>
+      <div class="hint"><span aria-hidden="true">ⓘ</span><span><strong>How to use:</strong> click Start Discord, wait for Connected, then join the shown voice channel and speak. Keep this dashboard open while using the free Render service.</span></div>
+      <div class="footer"><span>Updates automatically while this page is open</span><button id="logout" class="link-button" type="button">Sign out</button></div>
+    </section>
+  </main>
+  <script>
+    const loginView = document.querySelector('#login');
+    const dashboardView = document.querySelector('#dashboard');
+    const loginError = document.querySelector('#login-error');
+    const detail = document.querySelector('#detail');
+    const startButton = document.querySelector('#start');
+    const stopButton = document.querySelector('#stop');
+    let pollTimer;
+
+    async function api(path, options = {}) {
+      const response = await fetch(path, { credentials: 'same-origin', ...options,
+        headers: { 'Content-Type': 'application/json', ...(options.headers || {}) } });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) throw Object.assign(new Error(body.detail || 'Request failed'), { status: response.status });
+      return body;
+    }
+
+    function showLogin(message = '') {
+      clearInterval(pollTimer);
+      dashboardView.classList.add('hidden');
+      loginView.classList.remove('hidden');
+      loginError.textContent = message;
+    }
+
+    function showDashboard() {
+      loginView.classList.add('hidden');
+      dashboardView.classList.remove('hidden');
+      refreshStatus();
+      clearInterval(pollTimer);
+      pollTimer = setInterval(refreshStatus, 5 * 60 * 1000);
+    }
+
+    function renderStatus(state) {
+      const status = state.status || 'stopped';
+      const labels = { connected: 'Connected', starting: 'Starting', connecting: 'Joining voice', reconnecting: 'Reconnecting', stopping: 'Stopping', stopped: 'Stopped', error: 'Needs attention' };
+      const statusNode = document.querySelector('#connection-status');
+      statusNode.innerHTML = `<span class="dot ${status === 'connected' ? 'connected' : status === 'error' ? 'error' : ''}"></span><span>${labels[status] || status}</span>`;
+      document.querySelector('#channel').textContent = state.channel_id ? `Voice channel ID · ${state.channel_id}` : 'Voice channel not set';
+      detail.textContent = state.detail || '';
+      detail.classList.toggle('error', status === 'error');
+      const busy = ['starting', 'connecting', 'reconnecting', 'stopping'].includes(status);
+      startButton.disabled = busy || status === 'connected';
+      stopButton.disabled = busy || status === 'stopped' || status === 'error';
+    }
+
+    async function refreshStatus() {
+      try { renderStatus(await api('/api/status')); }
+      catch (error) { if (error.status === 401) showLogin(); else detail.textContent = error.message; }
+    }
+
+    document.querySelector('#login-form').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const button = document.querySelector('#login-button');
+      button.disabled = true;
+      loginError.textContent = '';
+      try {
+        await api('/api/login', { method: 'POST', body: JSON.stringify({ password: document.querySelector('#password').value }) });
+        document.querySelector('#password').value = '';
+        showDashboard();
+      } catch (error) { loginError.textContent = error.message; }
+      finally { button.disabled = false; }
+    });
+
+    startButton.addEventListener('click', async () => {
+      startButton.disabled = true;
+      try { renderStatus(await api('/api/bridge/start', { method: 'POST' })); }
+      catch (error) { detail.textContent = error.message; detail.classList.add('error'); }
+      await refreshStatus();
+    });
+
+    stopButton.addEventListener('click', async () => {
+      stopButton.disabled = true;
+      try { renderStatus(await api('/api/bridge/stop', { method: 'POST' })); }
+      catch (error) { detail.textContent = error.message; detail.classList.add('error'); }
+      await refreshStatus();
+    });
+
+    document.querySelector('#logout').addEventListener('click', async () => {
+      try { await api('/api/logout', { method: 'POST' }); } finally { showLogin(''); }
+    });
+
+    api('/api/status').then((state) => { showDashboard(); renderStatus(state); })
+      .catch((error) => { if (error.status === 401) showLogin(); else showLogin(error.message); });
+  </script>
+</body>
+</html>

@@ -29,6 +29,10 @@ discord = [
     "discord-ext-voice-recv @ git+https://github.com/imayhaveborkedit/discord-ext-voice-recv.git@d2797694bdee467a3861def4cc9f328dbbf83ba2",
     "numpy>=1.24.0",
 ]
+dashboard = [
+    "fastapi>=0.115.0,<1.0.0",
+    "uvicorn[standard]>=0.30.0,<1.0.0",
+]
 dev = [
     "pytest==8.3.0",
     "pytest-asyncio==0.24.0",
@@ -42,6 +46,7 @@ calling-agent = "calling_agent.entrypoint:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/calling_agent"]
+artifacts = ["src/calling_agent/dashboard.html"]
 
 [tool.hatch.metadata]
 allow-direct-references = true

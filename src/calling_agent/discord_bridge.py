@@ -33,6 +33,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from typing import Callable
 
 import discord
 import numpy as np
@@ -128,7 +129,12 @@ def _to_discord_stereo(pcm: bytes, sample_rate: int, channels: int) -> bytes:
     return stereo.tobytes()
 
 
-async def run_bridge(channel_id: int | None = None, *, discover: bool = False) -> None:
+async def run_bridge(
+    channel_id: int | None = None,
+    *,
+    discover: bool = False,
+    status_callback: Callable[[str, str | None], None] | None = None,
+) -> None:
     import discord
     from discord.gateway import DiscordVoiceWebSocket
     from discord.voice_state import VoiceConnectionState
@@ -136,6 +142,12 @@ async def run_bridge(channel_id: int | None = None, *, discover: bool = False) -
     from livekit import api, rtc
 
     _install_dave_transition_fix(DiscordVoiceWebSocket, VoiceConnectionState)
+
+    def _report_status(status: str, detail: str | None = None) -> None:
+        if status_callback is not None:
+            status_callback(status, detail)
+
+    _report_status("starting", "Connecting to Discord…")
 
     load_dotenv()
     token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
@@ -302,6 +314,7 @@ async def run_bridge(channel_id: int | None = None, *, discover: bool = False) -
     async def on_ready() -> None:
         nonlocal voice, caller_audio_task
         logger.info("discord connected as %s", client.user)
+        _report_status("connecting", "Discord connected; joining the voice channel…")
 
         if discover:
             for guild in client.guilds:
@@ -387,6 +400,10 @@ async def run_bridge(channel_id: int | None = None, *, discover: bool = False) -
             "and registered for dispatch. Speak in the voice channel to test.",
             room_name,
         )
+        _report_status(
+            "connected",
+            f"Connected to {channel.name}; waiting for the LiveKit agent.",
+        )
 
         async def _monitor_dave() -> None:
             last_state = None
@@ -418,8 +435,16 @@ async def run_bridge(channel_id: int | None = None, *, discover: bool = False) -
         loop.create_task(_monitor_dave())
 
         async def _monitor_receive() -> None:
-            while voice is not None and voice.is_connected():
+            was_connected = voice.is_connected() if voice is not None else False
+            while voice is not None and not client.is_closed():
                 await asyncio.sleep(10)
+                connected = voice.is_connected()
+                if connected != was_connected:
+                    if connected:
+                        _report_status("connected", "Discord voice reconnected.")
+                    else:
+                        _report_status("reconnecting", "Discord voice disconnected; reconnecting…")
+                    was_connected = connected
                 reader = getattr(voice, "_reader", None)
                 sink = getattr(reader, "sink", None)
                 receiver_health = reader.health() if reader is not None and hasattr(reader, "health") else None
@@ -433,6 +458,24 @@ async def run_bridge(channel_id: int | None = None, *, discover: bool = False) -
                 )
 
         loop.create_task(_monitor_receive())
+
+        async def _monitor_playback() -> None:
+            """Restart the audio sender if Discord drops it during a reconnect."""
+            while voice is not None and not client.is_closed():
+                await asyncio.sleep(2)
+                if not voice.is_connected() or voice.is_playing():
+                    continue
+                try:
+                    voice.play(output)
+                except Exception:
+                    logger.exception("could not restart Discord audio playback")
+                else:
+                    logger.warning(
+                        "Discord audio player stopped; playback restarted (buffered=%d)",
+                        len(output._buf),
+                    )
+
+        loop.create_task(_monitor_playback())
 
     try:
         await client.start(token)
