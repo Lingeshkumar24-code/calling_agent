@@ -43,6 +43,9 @@ calling-agent = "calling_agent.entrypoint:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/calling_agent"]
 
+[tool.hatch.metadata]
+allow-direct-references = true
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
