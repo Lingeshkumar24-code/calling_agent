@@ -1,4 +1,4 @@
-"""Password-protected Render dashboard for the Discord voice bridge."""
+"""Render dashboard for the Discord voice bridge."""
 
 from __future__ import annotations
 
@@ -119,10 +119,12 @@ failed_logins: dict[str, tuple[int, float]] = {}
 
 
 def _dashboard_password() -> str:
-    return os.getenv("DASHBOARD_PASSWORD", "")
+    return os.getenv("DASHBOARD_PASSWORD", "").strip()
 
 
 def _require_session(request: Request) -> None:
+    if not _dashboard_password():
+        return
     token = request.cookies.get(COOKIE_NAME, "")
     if not token or token not in active_sessions:
         raise HTTPException(status_code=401, detail="Sign in to manage the Discord bridge.")
@@ -140,6 +142,11 @@ app = FastAPI(title="Calling Agent Dashboard", docs_url=None, redoc_url=None, li
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/api/config")
+async def config() -> dict[str, bool]:
+    return {"auth_enabled": bool(_dashboard_password())}
 
 
 @app.get("/")

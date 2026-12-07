@@ -161,7 +161,10 @@
       try { await api('/api/logout', { method: 'POST' }); } finally { showLogin(''); }
     });
 
-    api('/api/status').then((state) => { showDashboard(); renderStatus(state); })
+    api('/api/config').then((config) => {
+      if (!config.auth_enabled) document.querySelector('#logout').classList.add('hidden');
+      return api('/api/status');
+    }).then((state) => { showDashboard(); renderStatus(state); })
       .catch((error) => { if (error.status === 401) showLogin(); else showLogin(error.message); });
   </script>
 </body>
