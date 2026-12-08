@@ -503,14 +503,17 @@ async def run_bridge(
     finally:
         if ready_waiter is not None and not ready_waiter.done():
             ready_waiter.cancel()
-            try:
-                await ready_waiter
-            except asyncio.CancelledError:
-                pass
+            await asyncio.wait({ready_waiter}, timeout=1)
         if not client_task.done():
             client_task.cancel()
+            # discord.py can be inside a rate-limit/backoff wait that doesn't
+            # finish promptly after cancellation. Don't let shutdown cleanup
+            # hold the dashboard in "Starting" forever.
+            await asyncio.wait({client_task}, timeout=1)
+        if client_task.done() and not client_task.cancelled():
+            # Retrieve any exception when cancellation races with completion.
             try:
-                await client_task
+                client_task.exception()
             except asyncio.CancelledError:
                 pass
         if voice is not None:
