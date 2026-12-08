@@ -92,13 +92,24 @@ class BridgeController:
             return self.snapshot()
 
     async def _run(self) -> None:
+        bridge_task: asyncio.Task[None] | None = None
         try:
             channel_id = int(os.environ["DISCORD_VOICE_CHANNEL_ID"])
-            await run_bridge(channel_id, status_callback=self.update)
+            bridge_task = asyncio.create_task(
+                run_bridge(channel_id, status_callback=self.update),
+                name="discord-bridge-runtime",
+            )
+            # Keep a controller-level deadline so a stalled cleanup inside
+            # the Discord client cannot leave the dashboard stuck at Starting.
+            await asyncio.wait_for(asyncio.shield(bridge_task), timeout=95)
         except asyncio.CancelledError:
+            if bridge_task is not None and not bridge_task.done():
+                bridge_task.cancel()
             self.update("stopped", "Discord bridge stopped.")
             raise
         except TimeoutError as exc:
+            if bridge_task is not None and not bridge_task.done():
+                bridge_task.cancel()
             logger.exception("Discord bridge did not connect before the startup timeout")
             self.rate_limit_count += 1
             cooldown = min(900 * (2 ** (self.rate_limit_count - 1)), 6 * 60 * 60)
