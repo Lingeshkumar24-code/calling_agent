@@ -125,7 +125,11 @@
 
     function scheduleStatusPoll(state) {
       clearInterval(pollTimer);
-      pollTimer = setInterval(refreshStatus, state.retry_after > 0 ? 15000 : 5 * 60 * 1000);
+      const busy = ['starting', 'connecting', 'reconnecting', 'stopping'].includes(state.status);
+      // Keep the UI in sync during connection attempts. The old five-minute
+      // interval could leave a completed timeout looking like "Starting".
+      const interval = busy ? 2000 : state.retry_after > 0 ? 15000 : 30000;
+      pollTimer = setInterval(refreshStatus, interval);
     }
 
     async function refreshStatus() {
