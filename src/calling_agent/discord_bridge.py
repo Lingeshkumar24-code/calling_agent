@@ -501,6 +501,18 @@ async def run_bridge(
                 )
         await client_task
     finally:
+        async def _bounded_cleanup(coro, label: str, timeout: float = 2) -> None:
+            cleanup_task = asyncio.create_task(coro, name=f"cleanup-{label}")
+            done, _ = await asyncio.wait({cleanup_task}, timeout=timeout)
+            if cleanup_task not in done:
+                logger.warning("%s cleanup exceeded %.1f seconds", label, timeout)
+                cleanup_task.cancel()
+            else:
+                try:
+                    cleanup_task.result()
+                except Exception:
+                    logger.debug("%s cleanup failed", label, exc_info=True)
+
         if ready_waiter is not None and not ready_waiter.done():
             ready_waiter.cancel()
             await asyncio.wait({ready_waiter}, timeout=1)
@@ -519,22 +531,19 @@ async def run_bridge(
         if voice is not None:
             try:
                 voice.stop_listening()
-                await voice.disconnect(force=True)
+                await _bounded_cleanup(voice.disconnect(force=True), "Discord voice")
             except Exception:
                 pass
         output.cleanup()
         if caller_audio_task is not None:
             caller_audio_task.cancel()
-            try:
-                await caller_audio_task
-            except asyncio.CancelledError:
-                pass
+            await asyncio.wait({caller_audio_task}, timeout=1)
         if lk_room is not None:
             try:
-                await lk_room.disconnect()
+                await _bounded_cleanup(lk_room.disconnect(), "LiveKit room")
             except Exception:
                 pass
-        await client.close()
+        await _bounded_cleanup(client.close(), "Discord client")
 
 
 def _install_dave_transition_fix(websocket_type, connection_type) -> None:
