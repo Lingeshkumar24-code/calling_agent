@@ -108,25 +108,32 @@
       loginView.classList.add('hidden');
       dashboardView.classList.remove('hidden');
       refreshStatus();
-      clearInterval(pollTimer);
-      pollTimer = setInterval(refreshStatus, 5 * 60 * 1000);
     }
 
     function renderStatus(state) {
       const status = state.status || 'stopped';
-      const labels = { connected: 'Connected', starting: 'Starting', connecting: 'Joining voice', reconnecting: 'Reconnecting', stopping: 'Stopping', stopped: 'Stopped', error: 'Needs attention' };
+      const labels = { connected: 'Connected', starting: 'Starting', connecting: 'Joining voice', reconnecting: 'Reconnecting', stopping: 'Stopping', stopped: 'Stopped', rate_limited: 'Rate limited', error: 'Needs attention' };
       const statusNode = document.querySelector('#connection-status');
       statusNode.innerHTML = `<span class="dot ${status === 'connected' ? 'connected' : status === 'error' ? 'error' : ''}"></span><span>${labels[status] || status}</span>`;
       document.querySelector('#channel').textContent = state.channel_id ? `Voice channel ID · ${state.channel_id}` : 'Voice channel not set';
       detail.textContent = state.detail || '';
       detail.classList.toggle('error', status === 'error');
-      const busy = ['starting', 'connecting', 'reconnecting', 'stopping'].includes(status);
+      const busy = ['starting', 'connecting', 'reconnecting', 'stopping', 'rate_limited'].includes(status);
       startButton.disabled = busy || status === 'connected';
       stopButton.disabled = busy || status === 'stopped' || status === 'error';
     }
 
+    function scheduleStatusPoll(state) {
+      clearInterval(pollTimer);
+      pollTimer = setInterval(refreshStatus, state.retry_after > 0 ? 15000 : 5 * 60 * 1000);
+    }
+
     async function refreshStatus() {
-      try { renderStatus(await api('/api/status')); }
+      try {
+        const state = await api('/api/status');
+        renderStatus(state);
+        scheduleStatusPoll(state);
+      }
       catch (error) { if (error.status === 401) showLogin(); else detail.textContent = error.message; }
     }
 

@@ -39,6 +39,8 @@ class BridgeController:
         self.updated_at = time.time()
         self.task: asyncio.Task[None] | None = None
         self.lock = asyncio.Lock()
+        self.rate_limit_until = 0.0
+        self.rate_limit_count = 0
 
     def update(self, status: str, detail: str | None = None) -> None:
         self.status = status
@@ -48,16 +50,30 @@ class BridgeController:
 
     def snapshot(self) -> dict[str, Any]:
         channel_id = os.getenv("DISCORD_VOICE_CHANNEL_ID", "").strip()
+        retry_after = max(0, int(self.rate_limit_until - time.time() + 0.999))
+        status = self.status
+        detail = self.detail
+        if status == "rate_limited" and retry_after == 0:
+            status = "error"
+            detail = "The Discord rate-limit cooldown ended. You can try starting the bridge again."
         return {
-            "status": self.status,
-            "detail": self.detail,
+            "status": status,
+            "detail": detail,
             "channel_id": channel_id or None,
+            "retry_after": retry_after,
             "updated_at": self.updated_at,
         }
 
     async def start(self) -> dict[str, Any]:
         async with self.lock:
             if self.task is not None and not self.task.done():
+                return self.snapshot()
+
+            if self.rate_limit_until > time.time():
+                self.update(
+                    "rate_limited",
+                    "Discord temporarily rate limited this service. Wait for the cooldown before trying again.",
+                )
                 return self.snapshot()
 
             missing = [name for name in REQUIRED_ENV if not os.getenv(name, "").strip()]
@@ -83,6 +99,7 @@ class BridgeController:
             self.update("stopped", "Discord bridge stopped.")
             raise
         except Exception as exc:
+            logger.exception("Discord bridge stopped unexpectedly")
             message = f"Bridge error: {type(exc).__name__}"
             detail = str(exc).strip()
             if detail:
@@ -91,7 +108,26 @@ class BridgeController:
                     if secret:
                         detail = detail.replace(secret, "[hidden]")
                 message += f" — {detail[:240]}"
-            self.update("error", message)
+            response = getattr(exc, "response", None)
+            headers = getattr(response, "headers", {}) or {}
+            try:
+                retry_after = float(headers.get("Retry-After", 0))
+            except (TypeError, ValueError):
+                retry_after = 0
+            is_rate_limited = getattr(exc, "status", None) == 429 or (
+                "429" in detail and "rate limit" in detail.lower()
+            )
+            if is_rate_limited:
+                self.rate_limit_count += 1
+                cooldown = max(retry_after, min(900 * (2 ** (self.rate_limit_count - 1)), 6 * 60 * 60))
+                self.rate_limit_until = time.time() + cooldown
+                minutes = max(1, int((cooldown + 59) // 60))
+                self.update(
+                    "rate_limited",
+                    f"Discord temporarily rate limited this service. Automatic retries are paused for about {minutes} minute(s).",
+                )
+            else:
+                self.update("error", message)
         else:
             self.update("stopped", "Discord bridge stopped.")
 

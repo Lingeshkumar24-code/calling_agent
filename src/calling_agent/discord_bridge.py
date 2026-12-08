@@ -309,11 +309,15 @@ async def run_bridge(
             logger.info("caller sink closed (%d frames in)", state.frames_in)
 
     voice: voice_recv.VoiceRecvClient | None = None
+    bridge_initialized = False
 
     @client.event
     async def on_ready() -> None:
-        nonlocal voice, caller_audio_task
+        nonlocal voice, caller_audio_task, bridge_initialized
         logger.info("discord connected as %s", client.user)
+        if bridge_initialized:
+            logger.info("Discord client resumed; voice bridge is already initialized")
+            return
         _report_status("connecting", "Discord connected; joining the voice channel…")
 
         if discover:
@@ -404,6 +408,7 @@ async def run_bridge(
             "connected",
             f"Connected to {channel.name}; waiting for the LiveKit agent.",
         )
+        bridge_initialized = True
 
         async def _monitor_dave() -> None:
             last_state = None
