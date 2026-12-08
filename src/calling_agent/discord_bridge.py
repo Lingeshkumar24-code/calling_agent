@@ -174,6 +174,7 @@ async def run_bridge(
     client = discord.Client(intents=intents)
 
     loop = asyncio.get_running_loop()
+    bridge_ready = asyncio.Event()
 
     # LiveKit side
     lk_room = rtc.Room() if not discover else None
@@ -409,6 +410,7 @@ async def run_bridge(
             f"Connected to {channel.name}; waiting for the LiveKit agent.",
         )
         bridge_initialized = True
+        bridge_ready.set()
 
         async def _monitor_dave() -> None:
             last_state = None
@@ -482,9 +484,35 @@ async def run_bridge(
 
         loop.create_task(_monitor_playback())
 
+    client_task = asyncio.create_task(client.start(token), name="discord-client")
+    ready_waiter: asyncio.Task[bool] | None = None
     try:
-        await client.start(token)
+        if not discover:
+            ready_waiter = asyncio.create_task(bridge_ready.wait(), name="discord-bridge-ready")
+            done, _ = await asyncio.wait(
+                {client_task, ready_waiter},
+                timeout=90,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                raise TimeoutError(
+                    "Discord did not finish connecting within 90 seconds. "
+                    "Its API may still be rate limiting this service."
+                )
+        await client_task
     finally:
+        if ready_waiter is not None and not ready_waiter.done():
+            ready_waiter.cancel()
+            try:
+                await ready_waiter
+            except asyncio.CancelledError:
+                pass
+        if not client_task.done():
+            client_task.cancel()
+            try:
+                await client_task
+            except asyncio.CancelledError:
+                pass
         if voice is not None:
             try:
                 voice.stop_listening()

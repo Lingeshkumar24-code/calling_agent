@@ -55,7 +55,7 @@ class BridgeController:
         detail = self.detail
         if status == "rate_limited" and retry_after == 0:
             status = "error"
-            detail = "The Discord rate-limit cooldown ended. You can try starting the bridge again."
+            detail = "The Discord retry pause ended. You can try starting the bridge again."
         return {
             "status": status,
             "detail": detail,
@@ -72,7 +72,7 @@ class BridgeController:
             if self.rate_limit_until > time.time():
                 self.update(
                     "rate_limited",
-                    "Discord temporarily rate limited this service. Wait for the cooldown before trying again.",
+                    "Discord connection retries are paused. Wait for the cooldown before trying again.",
                 )
                 return self.snapshot()
 
@@ -98,6 +98,17 @@ class BridgeController:
         except asyncio.CancelledError:
             self.update("stopped", "Discord bridge stopped.")
             raise
+        except TimeoutError as exc:
+            logger.exception("Discord bridge did not connect before the startup timeout")
+            self.rate_limit_count += 1
+            cooldown = min(900 * (2 ** (self.rate_limit_count - 1)), 6 * 60 * 60)
+            self.rate_limit_until = time.time() + cooldown
+            minutes = max(1, int((cooldown + 59) // 60))
+            detail = str(exc).strip() or "Discord connection timed out."
+            self.update(
+                "rate_limited",
+                f"{detail} Retries are paused for about {minutes} minute(s) to prevent repeated requests.",
+            )
         except Exception as exc:
             logger.exception("Discord bridge stopped unexpectedly")
             message = f"Bridge error: {type(exc).__name__}"
