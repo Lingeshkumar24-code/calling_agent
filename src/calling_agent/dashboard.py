@@ -41,12 +41,31 @@ class BridgeController:
         self.lock = asyncio.Lock()
         self.rate_limit_until = 0.0
         self.rate_limit_count = 0
+        self.startup_watchdog: asyncio.TimerHandle | None = None
 
     def update(self, status: str, detail: str | None = None) -> None:
         self.status = status
         if detail:
             self.detail = detail
         self.updated_at = time.time()
+        if status in {"connected", "stopped", "error", "rate_limited"}:
+            if self.startup_watchdog is not None:
+                self.startup_watchdog.cancel()
+                self.startup_watchdog = None
+
+    def _startup_timed_out(self, task: asyncio.Task[None]) -> None:
+        if self.task is not task or task.done() or self.status not in {"starting", "connecting"}:
+            return
+        self.rate_limit_count += 1
+        cooldown = min(900 * (2 ** (self.rate_limit_count - 1)), 6 * 60 * 60)
+        self.rate_limit_until = time.time() + cooldown
+        minutes = max(1, int((cooldown + 59) // 60))
+        self.update(
+            "rate_limited",
+            "Discord did not finish connecting within 45 seconds. It may still be rate limiting this service. "
+            f"Retries are paused for about {minutes} minute(s).",
+        )
+        task.cancel()
 
     def snapshot(self) -> dict[str, Any]:
         channel_id = os.getenv("DISCORD_VOICE_CHANNEL_ID", "").strip()
@@ -89,6 +108,9 @@ class BridgeController:
 
             self.update("starting", "Starting the Discord voice bridge…")
             self.task = asyncio.create_task(self._run(), name="discord-voice-bridge")
+            self.startup_watchdog = asyncio.get_running_loop().call_later(
+                45, self._startup_timed_out, self.task
+            )
             return self.snapshot()
 
     async def _run(self) -> None:
@@ -105,7 +127,8 @@ class BridgeController:
         except asyncio.CancelledError:
             if bridge_task is not None and not bridge_task.done():
                 bridge_task.cancel()
-            self.update("stopped", "Discord bridge stopped.")
+            if self.status != "rate_limited":
+                self.update("stopped", "Discord bridge stopped.")
             raise
         except TimeoutError as exc:
             if bridge_task is not None and not bridge_task.done():
