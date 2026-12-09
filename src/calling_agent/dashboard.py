@@ -35,6 +35,10 @@ if not _app_logger.handlers:
     _app_logger.addHandler(_handler)
     _app_logger.propagate = False
 
+# Surface discord.py's voice/player errors (they otherwise vanish into the root
+# logger and playback appears to die with no trace).
+logging.getLogger("discord").setLevel(logging.WARNING)
+
 # Local runs keep credentials in the repo-root .env (Render injects env vars,
 # where this is a no-op).
 _ENV_FILE = Path(__file__).resolve().parents[2] / ".env"

@@ -58,6 +58,7 @@ class LiveKitToDiscord(discord.AudioSource):
         self._buf = bytearray()
         self._lock = threading.Lock()
         self._silence = bytes(FRAME_BYTES)
+        self.frames_read = 0
 
     def write(self, pcm: bytes) -> None:
         if not pcm:
@@ -70,6 +71,7 @@ class LiveKitToDiscord(discord.AudioSource):
                 del self._buf[:excess]
 
     def read(self) -> bytes:
+        self.frames_read += 1
         with self._lock:
             if len(self._buf) >= FRAME_BYTES:
                 chunk = bytes(self._buf[:FRAME_BYTES])
@@ -207,6 +209,44 @@ async def run_bridge(
     def _on_participant_connected(participant) -> None:
         logger.info("LiveKit participant joined room %s: %s", room_name, participant.identity)
 
+    async def _wait_for_audience(voice, channel, timeout: float = 300.0) -> None:
+        """Block until a human is present and Discord can encrypt outgoing audio.
+
+        The bot's DAVE/E2EE session stays ``can_encrypt=False`` while it is
+        alone in the channel, and Discord silently discards anything it sends
+        in that state. Waiting here keeps the greeting from being wasted.
+        """
+        started = time.monotonic()
+        reported = False
+        while time.monotonic() - started < timeout:
+            if voice is None or not voice.is_connected():
+                return
+            humans = [m.display_name for m in channel.members if not m.bot]
+            conn = getattr(voice, "_connection", None)
+            dave = getattr(conn, "dave_session", None)
+            ready = bool(getattr(dave, "can_encrypt", False)) if dave is not None else True
+            if humans and ready:
+                logger.info("caller present (%s) and DAVE ready; starting the agent", humans)
+                return
+            if humans and not reported:
+                reported = True
+                _report_status(
+                    "waiting",
+                    f"{', '.join(humans)} is in {channel.name}; waiting for Discord "
+                    "to finish encrypting the call…",
+                )
+            elif not humans and not reported:
+                _report_status(
+                    "waiting",
+                    f"Joined {channel.name}. Join the voice channel — the agent "
+                    "starts speaking once you are there.",
+                )
+                reported = True
+            await asyncio.sleep(0.5)
+        logger.warning(
+            "no caller with a ready DAVE session within %.0fs; starting anyway", timeout
+        )
+
     if lk_room is not None:
         lk_room.on("participant_connected", _on_participant_connected)
 
@@ -309,6 +349,9 @@ async def run_bridge(
         def cleanup(self) -> None:
             logger.info("caller sink closed (%d frames in)", state.frames_in)
 
+    def _new_caller_sink() -> "CallerSink":
+        return CallerSink()
+
     voice: voice_recv.VoiceRecvClient | None = None
     bridge_initialized = False
 
@@ -383,6 +426,11 @@ async def run_bridge(
             cls=voice_recv.VoiceRecvClient, self_deaf=False, self_mute=False
         )
         try:
+            # Discord drops the bot's outgoing audio until its DAVE/E2EE
+            # session is active, and that session only completes once another
+            # member is in the channel. Starting the LiveKit room earlier means
+            # the agent greets an empty channel and the caller hears silence.
+            await _wait_for_audience(voice, channel)
             await lk_room.connect(livekit.url, _mint_token(livekit, room_name, "discord-bridge"))
             await publish_mic()
             caller_audio_task = asyncio.create_task(_capture_caller_frames())
@@ -390,7 +438,7 @@ async def run_bridge(
             await voice.disconnect(force=True)
             voice = None
             raise
-        voice.listen(CallerSink())
+        voice.listen(_new_caller_sink())
         voice.play(output)  # start transmitting the agent's audio
         conn = getattr(voice, "_connection", None)
         logger.info(
@@ -436,6 +484,22 @@ async def run_bridge(
                         last_state = state
 
                     if getattr(d, "ready", False):
+                        # The DAVE transition rebuilds the voice connection's
+                        # encoder; a player started before it can stay alive
+                        # (is_playing() True) while sending nothing.
+                        if voice is not None and voice.is_connected():
+                            try:
+                                voice.stop()
+                            except Exception:
+                                logger.debug("voice.stop() during DAVE restart failed", exc_info=True)
+                            try:
+                                voice.play(output)
+                                logger.info("DAVE ready; Discord playback restarted")
+                            except Exception:
+                                logger.exception("could not restart playback after DAVE became ready")
+                            if voice.is_connected() and not voice.is_listening():
+                                voice.listen(_new_caller_sink())
+                                logger.info("re-attached caller sink after DAVE transition")
                         return
                 await asyncio.sleep(2)
 
@@ -467,18 +531,38 @@ async def run_bridge(
         loop.create_task(_monitor_receive())
 
         async def _monitor_playback() -> None:
-            """Restart the audio sender if Discord drops it during a reconnect."""
+            """Restart the audio sender if Discord drops it or stops draining it."""
+            last_read = output.frames_read
+            last_out = state.frames_out
+            stalls = 0
             while voice is not None and not client.is_closed():
                 await asyncio.sleep(2)
-                if not voice.is_connected() or voice.is_playing():
+                if not voice.is_connected():
                     continue
+                playing = voice.is_playing()
+                reads = output.frames_read
+                produced = state.frames_out - last_out
+                # Agent audio keeps arriving but the player consumed nothing:
+                # the sender was orphaned (usually by a DAVE transition).
+                stalled = playing and reads == last_read and produced > 0
+                last_read, last_out = reads, state.frames_out
+                stalls = stalls + 1 if stalled else 0
+                if playing and stalls < 3:
+                    continue
+                reason = "stopped" if not playing else "stalled"
                 try:
+                    if playing:
+                        voice.stop()
                     voice.play(output)
                 except Exception:
                     logger.exception("could not restart Discord audio playback")
                 else:
+                    stalls = 0
+                    if voice.is_connected() and not voice.is_listening():
+                        voice.listen(_new_caller_sink())
                     logger.warning(
-                        "Discord audio player stopped; playback restarted (buffered=%d)",
+                        "Discord audio player %s; playback restarted (buffered=%d)",
+                        reason,
                         len(output._buf),
                     )
 
