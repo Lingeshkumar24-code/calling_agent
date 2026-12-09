@@ -499,12 +499,13 @@ class CallingAgent(Agent):
         tools: list[llm.Tool],
         model_settings: object,
     ):
-        """Stream the reply sentence by sentence, then guardrail each one.
+        """Buffer the full reply, then speak it as one complete message.
 
-        Buffering the whole draft (the old behaviour) meant the caller heard
-        nothing until the model had finished plus TTS had started - about a
-        second of avoidable silence on every turn. Releasing each finished
-        sentence lets TTS begin while the model is still writing the rest.
+        The old sentence-by-sentence streaming handed each sentence to TTS as
+        a separate request, which created gaps between sentences and made the
+        voice sound chopped up ("one word at a time"). qwen3.8-27b answers in
+        ~0.2 s, so buffering the full draft costs almost nothing and gives the
+        caller a smooth, complete sentence every time.
         """
         t0 = time.monotonic()
         chat_ctx = _trim_history(chat_ctx)
@@ -514,22 +515,15 @@ class CallingAgent(Agent):
             # Do not let the LLM improvise during a latched handoff.
             async for _chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):  # type: ignore[arg-type]
                 pass
-            self._remember(
-                "agent",
-                "I hear that this is stressful, and I am connecting you to a human specialist right now.",
-            )
-            yield (
+            line = (
                 "I hear that this is stressful, and I am connecting you to a "
                 "human specialist right now."
             )
+            self._remember("agent", line)
+            yield line
             return
 
         draft: list[str] = []
-        buffer = ""
-        spoken_any = False
-        stopped = False
-        first_at: float | None = None
-
         async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):  # type: ignore[arg-type]
             delta = ""
             if isinstance(chunk, str):
@@ -539,83 +533,40 @@ class CallingAgent(Agent):
             if not delta:
                 continue
             draft.append(delta)
-            buffer += delta
 
-            while not stopped:
-                sentence, buffer = _pop_sentence(buffer)
-                if sentence is None:
-                    break
-                if safety is None:
-                    if first_at is None:
-                        first_at = time.monotonic() - t0
-                    spoken_any = True
-                    yield sentence
-                    continue
-                reply, allowed, reason = enforce_reply_guardrail(
-                    sentence, self._latest_cited_clauses, safety
-                )
-                self.bus.publish(
-                    "reply_guardrail.out",
-                    {
-                        "passed": allowed,
-                        "reason": reason,
-                        "cited_clauses": self._latest_cited_clauses,
-                    },
-                )
-                if not allowed and spoken_any:
-                    # The rest of the draft is unsafe too; stop rather than
-                    # repeat the safe fallback sentence by sentence.
-                    stopped = True
-                    buffer = ""
-                    break
-                if first_at is None:
-                    first_at = time.monotonic() - t0
-                spoken_any = True
-                yield reply
+        reply = "".join(draft).strip()
+        first_at = time.monotonic() - t0
 
-        if buffer.strip() and not stopped:
-            tail = buffer.strip()
-            if safety is not None:
-                tail, allowed, reason = enforce_reply_guardrail(
-                    tail, self._latest_cited_clauses, safety
-                )
-                self.bus.publish(
-                    "reply_guardrail.out",
-                    {
-                        "passed": allowed,
-                        "reason": reason,
-                        "cited_clauses": self._latest_cited_clauses,
-                    },
-                )
-                if not allowed and spoken_any:
-                    tail = ""
-            if tail:
-                if first_at is None:
-                    first_at = time.monotonic() - t0
-                spoken_any = True
-                yield tail
-
-        logger.info(
-            "LLM reply in %.2fs, first sentence at %s (messages=%d, prompt_chars=%d)",
-            time.monotonic() - t0,
-            ("%.2fs" % first_at) if first_at is not None else "never",
-            len(chat_ctx.items),
-            sum(len(getattr(item, "text_content", None) or "") for item in chat_ctx.items),
-        )
-        self._remember("agent", "".join(draft))
-
-        if not spoken_any and not stopped:
+        if not reply:
             # An empty draft would otherwise be pure silence after a question.
-            line = _EMPTY_REPLY_FALLBACK.get(
-                self._last_language, _EMPTY_REPLY_FALLBACK["en"]
-            )
+            reply = _empty_reply_fallback(self._last_language)
             logger.warning(
-                "LLM returned no usable text (%d chars); apologising in %s",
-                len("".join(draft)),
+                "LLM returned no usable text; apologising in %s",
                 self._last_language,
             )
-            self._remember("agent", line)
-            yield line
+
+        if safety is not None:
+            reply, allowed, reason = enforce_reply_guardrail(
+                reply, self._latest_cited_clauses, safety
+            )
+            self.bus.publish(
+                "reply_guardrail.out",
+                {
+                    "passed": allowed,
+                    "reason": reason,
+                    "cited_clauses": self._latest_cited_clauses,
+                },
+            )
+
+        self._remember("agent", reply)
+        logger.info(
+            "LLM reply in %.2fs (messages=%d, prompt_chars=%d, chars=%d)",
+            time.monotonic() - t0,
+            len(chat_ctx.items),
+            sum(len(getattr(item, "text_content", None) or "") for item in chat_ctx.items),
+            len(reply),
+        )
+        yield reply
 
     def _on_agent_state_changed(self, event: object) -> None:
         """Track the floor state and emit TTS completion evidence."""
@@ -659,6 +610,24 @@ class CallingAgent(Agent):
             phone_number,
             self._room.name,
         )
+
+
+async def _prewarm_plugins(agent: "CallingAgent") -> None:
+    """Warm STT/LLM/TTS backends so the first reply is not cold-start delayed."""
+    import asyncio as _asyncio
+
+    for name, plugin in (("stt", agent.stt), ("llm", agent.llm), ("tts", agent.tts)):
+        prewarm = getattr(plugin, "prewarm", None)
+        if prewarm is None:
+            continue
+        try:
+            if _asyncio.iscoroutinefunction(prewarm):
+                await prewarm()
+            else:
+                prewarm()
+            logger.info("prewarmed %s plugin", name)
+        except Exception:
+            logger.debug("prewarm failed for %s plugin", name, exc_info=True)
 
 
 async def entrypoint(ctx: agents.JobContext) -> None:
@@ -774,3 +743,12 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         room_output_options=RoomOutputOptions(transcription_enabled=True),
     )
     logger.info("AgentSession started in room %s", ctx.room.name)
+
+    # Warm the inference paths before the first caller arrives so the greeting
+    # and first reply are not delayed by cold connections. Fire-and-forget;
+    # never blocks startup.
+    try:
+        loop = asyncio.get_running_loop()
+        loop.create_task(_prewarm_plugins(agent), name="agent-prewarm")
+    except RuntimeError:
+        pass
