@@ -698,10 +698,16 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         # learns callers who pause longer.
         turn_handling=TurnHandlingOptions(
             turn_detection="vad",
-            endpointing=EndpointingOptions(mode="dynamic", min_delay=0.55, max_delay=2.5, alpha=0.85),
+            endpointing=EndpointingOptions(mode="dynamic", min_delay=0.45, max_delay=2.5, alpha=0.85),
         ),
     )
     agent._session = session
+
+    # Warm the TTS (and LLM/STT) connections *before* the agent joins the
+    # room. Edge-TTS's first websocket costs ~0.8-1.2 s; warming it here means
+    # the greeting in on_enter() starts speaking immediately instead of after
+    # a cold-start delay. One-time startup cost, never blocks callers.
+    await _prewarm_plugins(agent)
 
     @session.on("metrics_collected")
     def _on_metrics(event: object) -> None:
@@ -743,12 +749,3 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         room_output_options=RoomOutputOptions(transcription_enabled=True),
     )
     logger.info("AgentSession started in room %s", ctx.room.name)
-
-    # Warm the inference paths before the first caller arrives so the greeting
-    # and first reply are not delayed by cold connections. Fire-and-forget;
-    # never blocks startup.
-    try:
-        loop = asyncio.get_running_loop()
-        loop.create_task(_prewarm_plugins(agent), name="agent-prewarm")
-    except RuntimeError:
-        pass
