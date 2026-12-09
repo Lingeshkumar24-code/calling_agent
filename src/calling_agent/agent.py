@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 import logging
+import re
 import time
 from typing import Optional
 
@@ -59,6 +60,61 @@ from .phone import SIPPhone
 from .plugins import build_llm, build_stt, build_tts, build_vad
 
 logger = logging.getLogger(__name__)
+
+# Groq's free tier allows about 8k tokens per minute and every turn resends the
+# whole chat, so a long call would rate-limit itself. Older turns are already
+# summarised by the cross-call memory, so only the recent ones are replayed.
+_MAX_HISTORY_ITEMS = 10
+
+# End of a spoken sentence in English and the main Indic scripts.
+_SENTENCE_END = re.compile(r"[.!?।॥؟]+[\"'”’)\]]?\s+|\n+")
+
+# Dots inside these must not end a sentence ("Rs. 5,000", "Mr. Ramesh").
+_ABBREVIATIONS = {
+    "mr", "mrs", "ms", "dr", "rs", "inr", "no", "vs", "etc", "e.g", "i.e", "approx",
+}
+
+# Used only when the model returns nothing usable, so a silent turn never
+# follows a caller's question.
+_EMPTY_REPLY_FALLBACK = {
+    "en": "Sorry, I did not catch that. Could you say it once more, please?",
+    "hi": "माफ़ कीजिए, मैं समझ नहीं पाया। कृपया एक बार फिर बोलिए।",
+    "ta": "மன்னிக்கவும், எனக்கு புரியவில்லை. தயவுசெய்து மீண்டும் சொல்லுங்கள்.",
+    "te": "క్షమించండి, నాకు అర్థం కాలేదు. దయచేసి మళ్లీ చెప్పండి.",
+    "kn": "ಕ್ಷಮಿಸಿ, ನನಗೆ ಅರ್ಥವಾಗಲಿಲ್ಲ. ದಯವಿಟ್ಟು ಇನ್ನೊಮ್ಮೆ ಹೇಳಿ.",
+    "ml": "ക്ഷമിക്കണം, എനിക്ക് മനസ്സിലായില്ല. ഒന്നുകൂടി പറയാമോ?",
+}
+
+
+def _pop_sentence(text: str) -> tuple[str | None, str]:
+    """Split off the first finished sentence, or return ``(None, text)``.
+
+    Only a full sentence is released so the TTS never speaks half a clause, but
+    releasing it early is what removes a whole LLM completion from the delay
+    before the caller hears anything.
+    """
+    for match in _SENTENCE_END.finditer(text):
+        end = match.end()
+        if end < 20:  # "Yes." alone is not worth a separate synthesis call
+            continue
+        head = text[: match.start()]
+        word = head.rsplit(None, 1)[-1].lower().strip("\"'(") if head.strip() else ""
+        if word in _ABBREVIATIONS:
+            continue
+        # Keep the trailing whitespace: the TTS sentence tokenizer needs it to
+        # see the boundary, otherwise "Ramesh.We can" is read as one sentence
+        # and the whole reply is synthesized as a single request.
+        return text[:end], text[end:]
+    return None, text
+
+
+def _trim_history(chat_ctx: llm.ChatContext) -> llm.ChatContext:
+    """Keep the system prompt plus the most recent turns only."""
+    items = list(chat_ctx.items)
+    if len(items) <= _MAX_HISTORY_ITEMS:
+        return chat_ctx
+    keep_head = 1 if items and getattr(items[0], "role", "") == "system" else 0
+    return llm.ChatContext(items=items[:keep_head] + items[-_MAX_HISTORY_ITEMS:])
 
 # LiveKit data topic used by the demo page's text fallback (when no mic is available).
 TEXT_CHAT_TOPIC = "calling.chat"
@@ -135,6 +191,8 @@ class CallingAgent(Agent):
         self._store_raw_audio = store_raw_audio
         self._room: Optional[rtc.Room] = None
         self._caller_identity: Optional[str] = None
+        # Kept so an empty model reply can still apologise in the caller's language.
+        self._last_language = "en"
         self._session: Optional[AgentSession] = None
         self._memory = memory or CallMemory()
         self._memory_key: Optional[str] = None
@@ -397,6 +455,7 @@ class CallingAgent(Agent):
         self.floor_controller.state = FloorState.THINKING
         frame = self.audio_buffer.drain_frame(sample_rate_hz=8000)
         turn_result = self.evaluate_turn(transcript, frame)
+        self._last_language = (turn_result.language_id or "en")[:2]
 
         logger.info(
             "Turn from %s | heard=%r | lang=%s | action=%s | handoff=%s | silence=%.1fs | cited=%s",
@@ -418,44 +477,123 @@ class CallingAgent(Agent):
         tools: list[llm.Tool],
         model_settings: object,
     ):
-        """Buffer the LLM draft, then enforce the pre-TTS reply guardrail."""
-        t0 = time.monotonic()
-        parts: list[str] = []
-        async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):  # type: ignore[arg-type]
-            if isinstance(chunk, str):
-                parts.append(chunk)
-            elif isinstance(chunk, llm.ChatChunk) and chunk.delta:
-                parts.append(chunk.delta.content or "")
-        logger.info("LLM draft ready in %.2fs", time.monotonic() - t0)
+        """Stream the reply sentence by sentence, then guardrail each one.
 
+        Buffering the whole draft (the old behaviour) meant the caller heard
+        nothing until the model had finished plus TTS had started - about a
+        second of avoidable silence on every turn. Releasing each finished
+        sentence lets TTS begin while the model is still writing the rest.
+        """
+        t0 = time.monotonic()
+        chat_ctx = _trim_history(chat_ctx)
         safety = self._latest_safety
+
         if safety is not None and safety.action == SafetyAction.HAND_OFF:
             # Do not let the LLM improvise during a latched handoff.
+            async for _chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):  # type: ignore[arg-type]
+                pass
+            self._remember(
+                "agent",
+                "I hear that this is stressful, and I am connecting you to a human specialist right now.",
+            )
             yield (
                 "I hear that this is stressful, and I am connecting you to a "
                 "human specialist right now."
             )
             return
 
-        draft = "".join(parts)
-        if safety is None:
-            self._remember("agent", draft)
-            yield draft
-            return
+        draft: list[str] = []
+        buffer = ""
+        spoken_any = False
+        stopped = False
+        first_at: float | None = None
 
-        reply, allowed, reason = enforce_reply_guardrail(
-            draft, self._latest_cited_clauses, safety
+        async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):  # type: ignore[arg-type]
+            delta = ""
+            if isinstance(chunk, str):
+                delta = chunk
+            elif isinstance(chunk, llm.ChatChunk) and chunk.delta:
+                delta = chunk.delta.content or ""
+            if not delta:
+                continue
+            draft.append(delta)
+            buffer += delta
+
+            while not stopped:
+                sentence, buffer = _pop_sentence(buffer)
+                if sentence is None:
+                    break
+                if safety is None:
+                    if first_at is None:
+                        first_at = time.monotonic() - t0
+                    spoken_any = True
+                    yield sentence
+                    continue
+                reply, allowed, reason = enforce_reply_guardrail(
+                    sentence, self._latest_cited_clauses, safety
+                )
+                self.bus.publish(
+                    "reply_guardrail.out",
+                    {
+                        "passed": allowed,
+                        "reason": reason,
+                        "cited_clauses": self._latest_cited_clauses,
+                    },
+                )
+                if not allowed and spoken_any:
+                    # The rest of the draft is unsafe too; stop rather than
+                    # repeat the safe fallback sentence by sentence.
+                    stopped = True
+                    buffer = ""
+                    break
+                if first_at is None:
+                    first_at = time.monotonic() - t0
+                spoken_any = True
+                yield reply
+
+        if buffer.strip() and not stopped:
+            tail = buffer.strip()
+            if safety is not None:
+                tail, allowed, reason = enforce_reply_guardrail(
+                    tail, self._latest_cited_clauses, safety
+                )
+                self.bus.publish(
+                    "reply_guardrail.out",
+                    {
+                        "passed": allowed,
+                        "reason": reason,
+                        "cited_clauses": self._latest_cited_clauses,
+                    },
+                )
+                if not allowed and spoken_any:
+                    tail = ""
+            if tail:
+                if first_at is None:
+                    first_at = time.monotonic() - t0
+                spoken_any = True
+                yield tail
+
+        logger.info(
+            "LLM reply in %.2fs, first sentence at %s (messages=%d, prompt_chars=%d)",
+            time.monotonic() - t0,
+            ("%.2fs" % first_at) if first_at is not None else "never",
+            len(chat_ctx.items),
+            sum(len(getattr(item, "text_content", None) or "") for item in chat_ctx.items),
         )
-        self._remember("agent", reply)
-        self.bus.publish(
-            "reply_guardrail.out",
-            {
-                "passed": allowed,
-                "reason": reason,
-                "cited_clauses": self._latest_cited_clauses,
-            },
-        )
-        yield reply
+        self._remember("agent", "".join(draft))
+
+        if not spoken_any and not stopped:
+            # An empty draft would otherwise be pure silence after a question.
+            line = _EMPTY_REPLY_FALLBACK.get(
+                self._last_language, _EMPTY_REPLY_FALLBACK["en"]
+            )
+            logger.warning(
+                "LLM returned no usable text (%d chars); apologising in %s",
+                len("".join(draft)),
+                self._last_language,
+            )
+            self._remember("agent", line)
+            yield line
 
     def _on_agent_state_changed(self, event: object) -> None:
         """Track the floor state and emit TTS completion evidence."""
@@ -547,6 +685,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             use_inference=settings.agent.use_livekit_inference,
             livekit_api_key=settings.livekit.api_key,
             livekit_api_secret=settings.livekit.api_secret,
+            fish=settings.fish,
         ),  # type: ignore[arg-type]
         vad=build_vad(),  # type: ignore[arg-type]
         instructions=settings.agent.instructions,
@@ -561,17 +700,50 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     )
 
     session = AgentSession(
-        # Whisper needs the whole sentence, so ending the turn on the first
-        # 0.5 s gap split one complaint into three fragments and made the agent
-        # look slow and confused. "dynamic" starts at a natural 0.85 s (enough
-        # for a breath between sentences) and learns the caller's real pause
-        # length, so people who pause longer are not cut off.
+        # The Groq Whisper call takes about a second after the caller stops, so
+        # committing the turn at 0.3 s split one complaint into three and made
+        # the agent answer the first clause while the caller was still talking.
+        # 0.85 s covers a normal breath between sentences and the detector then
+        # learns callers who pause longer.
         turn_handling=TurnHandlingOptions(
             turn_detection="vad",
-            endpointing=EndpointingOptions(mode="dynamic", min_delay=0.85, max_delay=2.5, alpha=0.85),
+            endpointing=EndpointingOptions(mode="dynamic", min_delay=0.55, max_delay=2.5, alpha=0.85),
         ),
     )
     agent._session = session
+
+    @session.on("metrics_collected")
+    def _on_metrics(event: object) -> None:
+        """One log line per stage, mirroring LiveKit's latency view."""
+        metric = getattr(event, "metrics", None)
+        if metric is None:
+            return
+        kind = type(metric).__name__
+        if kind == "EOUMetrics":
+            logger.info(
+                "latency eou=%.2fs stt_final=%.2fs turn_hook=%.2fs",
+                metric.end_of_utterance_delay,
+                metric.transcription_delay,
+                metric.on_user_turn_completed_delay,
+            )
+        elif kind == "LLMMetrics":
+            logger.info(
+                "latency llm ttft=%.2fs total=%.2fs tokens=%d",
+                metric.ttft,
+                metric.duration,
+                metric.completion_tokens,
+            )
+        elif kind == "TTSMetrics":
+            logger.info(
+                "latency tts ttfb=%.2fs total=%.2fs audio=%.2fs",
+                metric.ttfb,
+                metric.duration,
+                metric.audio_duration,
+            )
+        elif kind == "STTMetrics":
+            logger.info(
+                "latency stt total=%.2fs audio=%.2fs", metric.duration, metric.audio_duration
+            )
 
     await session.start(
         room=ctx.room,

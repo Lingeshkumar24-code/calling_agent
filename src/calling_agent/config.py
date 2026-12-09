@@ -48,7 +48,14 @@ class GroqSettings(BaseSettings):
     base_url: str = Field(
         "https://api.groq.com/openai/v1", description="Groq OpenAI-compatible endpoint"
     )
-    llm_model: str = Field("openai/gpt-oss-120b", description="Groq chat model")
+    llm_model: str = Field(
+        "qwen/qwen3.8-27b",
+        description=(
+            "Groq chat model. qwen3.8-27b answers in ~0.2 s and handles Indian "
+            "languages well; gpt-oss models are slower because they reason "
+            "before speaking."
+        ),
+    )
     stt_model: str = Field(
         "whisper-large-v3",
         description=(
@@ -71,9 +78,25 @@ class GroqSettings(BaseSettings):
     )
 
 
+class FishSettings(BaseSettings):
+    """Fish Audio TTS settings (``s3-pro-free``, key required, no card)."""
+
+    api_key: str = Field("", description="Fish Audio API key")
+    model: str = Field("s3-pro-free", description="Fish Audio model id")
+    reference_id: str | None = Field(
+        None, description="Optional Fish voice reference id (a cloned voice)"
+    )
+    base_url: str = Field(
+        "https://api.fish.audio/v1/tts", description="Fish Audio TTS endpoint"
+    )
+
+    model_config = SettingsConfigDict(
+        env_prefix="FISH_", env_file=".env", env_file_encoding="utf-8", extra="ignore"
+    )
+
+
 class LLMProviderSettings(BaseSettings):
     """LLM (OpenAI / declared API) provider settings."""
-
     api_key: str = Field("", description="OpenAI API key")
     model: str = Field("gpt-4o-mini", description="LLM model name")
 
@@ -185,27 +208,15 @@ class AgentSettings(BaseSettings):
     name: str = Field("Voice-Aware Collections Assistant", description="Agent display name")
     default_language: str = Field("en", description="Default conversation language")
     instructions: str = Field(
-        "You are a warm, natural-sounding Indian customer-care agent for a "
-        "collections team. You sound like a real person on a phone call in "
-        "India: relaxed, polite and concise, never scripted or robotic. "
-        "You support English and Indian languages (Hindi, Kannada, Tamil, "
-        "Telugu, Malayalam, Marathi, Bengali, Gujarati) and you mirror the "
-        "caller exactly - if they speak Hindi, answer in Hindi, if they mix "
-        "Hindi and English, mix it the same way, and an English question gets "
-        "a natural Indian-English answer. Never switch to a language the "
-        "caller has not used in their latest message. "
-        "Speak the way people actually talk: short sentences, contractions, "
-        "and an occasional 'sir', 'madam' or 'ji'. Do not repeat that you are "
-        "an AI on every turn - say it once at the start of the call, then just "
-        "help. Never read out form letters or bullet points. "
-        "Never use pressure wording, cite only approved policy clauses, and "
-        "offer a human handoff straight away if the caller is distressed or "
-        "asks for one. Never invent balances or account figures; when verified "
-        "account data is unavailable, say you will share a written statement or "
-        "connect a specialist. "
-        "Keep every spoken reply to one or two short sentences (about 25 words) "
-        "so the caller is never left waiting, and ask at most one question at a "
-        "time.",
+        "You are a warm Indian customer-care agent for a collections team, on a "
+        "phone call. Sound like a real person: relaxed, polite, never scripted. "
+        "Mirror the caller's language exactly (English, Hindi, Kannada, Tamil, "
+        "Telugu, Malayalam, Marathi, Bengali, Gujarati, or Hinglish) and never "
+        "switch to a language they did not just use. One or two short sentences, "
+        "about 25 words, at most one question. Say you are an AI once at the start "
+        "of the call, then just help. Never pressure; cite only approved policy "
+        "clauses; never invent balances or amounts. Offer a human handoff at once "
+        "if the caller is distressed or asks for one.",
         description="System instructions for the agent",
     )
     dispatch_name: str = Field(
@@ -234,7 +245,9 @@ class AgentSettings(BaseSettings):
     )
     tts_provider: str = Field(
         "auto",
-        description="TTS backend: auto | livekit | cartesia | edge (edge needs no key)",
+        description=(
+            "TTS backend: auto | edge (keyless, default) | fish | livekit | cartesia"
+        ),
     )
     edge_tts_voice: str = Field(
         "en-IN-NeerjaExpressiveNeural",
@@ -259,6 +272,7 @@ class Settings(BaseSettings):
     tts: TTSProviderSettings = Field(default_factory=TTSProviderSettings)  # type: ignore[arg-type]
     sip: SIPProviderSettings = Field(default_factory=SIPProviderSettings)
     groq: GroqSettings = Field(default_factory=GroqSettings)
+    fish: "FishSettings" = Field(default_factory=lambda: FishSettings())
     affect: AffectSettings = Field(default_factory=AffectSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)
     agent: AgentSettings = Field(default_factory=AgentSettings)

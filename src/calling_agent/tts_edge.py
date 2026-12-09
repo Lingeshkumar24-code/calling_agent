@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import time
 import uuid
 
 import av
@@ -216,7 +217,61 @@ class EdgeChunkedStream(tts.ChunkedStream):
             if chunk.get("type") == "audio" and chunk.get("data"):
                 yield chunk["data"]
 
+    async def _hedged_audio(self, text: str, voice: str, hedge_after: float = 0.6):
+        """Race a second request when the first edge-tts connection is slow.
+
+        Microsoft's free endpoint occasionally takes 1.5-2 s to start a new
+        websocket (about a third of calls) while normally answering in ~0.5 s.
+        Waiting on one request makes those turns feel stalled, so a duplicate is
+        started and whichever speaks first is kept; the other is closed.
+        """
+        first = self._iter_audio(text, voice).__aiter__()
+        pending = asyncio.ensure_future(first.__anext__())
+        timer = asyncio.ensure_future(asyncio.sleep(hedge_after))
+        second: object = None
+        try:
+            done, _ = await asyncio.wait(
+                {pending, timer}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if pending in done:
+                timer.cancel()
+                try:
+                    yield pending.result()
+                except StopAsyncIteration:
+                    return
+                async for chunk in first:
+                    yield chunk
+                return
+
+            # First attempt is late: start a duplicate and keep the winner.
+            second = self._iter_audio(text, voice).__aiter__()
+            backup = asyncio.ensure_future(second.__anext__())
+            done, _ = await asyncio.wait(
+                {pending, backup}, return_when=asyncio.FIRST_COMPLETED
+            )
+            winner, loser = (backup, pending) if backup in done else (pending, backup)
+            winner_iter, loser_iter = (
+                (second, first) if backup in done else (first, second)
+            )
+            loser.cancel()
+            try:
+                await loser_iter.aclose()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            try:
+                yield winner.result()
+            except StopAsyncIteration:
+                return
+            async for chunk in winner_iter:  # type: ignore[union-attr]
+                yield chunk
+        finally:
+            timer.cancel()
+            if not pending.done():
+                pending.cancel()
+
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
+        started = time.monotonic()
+        first_push: float | None = None
         output_emitter.initialize(
             request_id=str(uuid.uuid4()),
             sample_rate=self._tts.sample_rate,
@@ -234,17 +289,22 @@ class EdgeChunkedStream(tts.ChunkedStream):
         pushed = 0
 
         def drain(frames) -> None:
-            nonlocal pushed
+            nonlocal pushed, first_push
             for frame in frames:
                 for out in resampler.resample(frame):
                     carry.extend(out.to_ndarray().tobytes())
                     while len(carry) >= _PUSH_BYTES:
+                        if first_push is None:
+                            first_push = time.monotonic() - started
+                            logger.info(
+                                "edge-tts first pcm in %.2fs (%r)", first_push, self._input_text[:40]
+                            )
                         output_emitter.push(bytes(carry[:_PUSH_BYTES]))
                         del carry[:_PUSH_BYTES]
                         pushed += _PUSH_BYTES
 
         async def decode_stream(selected_voice: str) -> None:
-            async for data in self._iter_audio(self._input_text, selected_voice):
+            async for data in self._hedged_audio(self._input_text, selected_voice):
                 for packet in decoder.parse(data):
                     drain(decoder.decode(packet))
 

@@ -46,5 +46,11 @@ services:
       # large-v3 keeps Indic speech in native script (turbo garbles it).
       - key: GROQ_STT_MODEL
         value: "whisper-large-v3"
+      # qwen answers in ~0.2 s; gpt-oss reasons for ~0.8 s before speaking.
+      - key: GROQ_LLM_MODEL
+        value: "qwen/qwen3.8-27b"
       - key: GROQ_API_KEY
+        sync: false
+      # Optional Fish Audio TTS key (free tier, not used while TTS is edge).
+      - key: FISH_API_KEY
         sync: false

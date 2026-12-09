@@ -21,8 +21,8 @@ from pathlib import Path
 
 logger = logging.getLogger("calling_agent.memory")
 
-MAX_TURNS = 12
-MAX_TEXT = 400
+MAX_TURNS = 6
+MAX_TEXT = 240
 
 
 def memory_key(room_name: str, caller_identity: str | None = None) -> str:
@@ -97,8 +97,8 @@ class CallMemory:
             for turn in turns
         ]
         return (
-            "Previous conversation with this caller (oldest first). Remember it, do not "
-            "ask again for facts already given, and acknowledge what was already agreed. "
-            "Continue in the language the caller used there unless they switch now:\n"
-            + "\n".join(lines)
+            "Previous conversation with this caller (oldest first). Reply in the "
+            "language of the caller's latest message even if these older turns are "
+            "in another language. Use this only for facts already given; do not ask "
+            "again for anything already answered.\n" + "\n".join(lines)
         )

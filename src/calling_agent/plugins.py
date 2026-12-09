@@ -13,6 +13,7 @@ from livekit.plugins import cartesia, deepgram, openai, silero
 
 from .config import (
     AgentSettings,
+    FishSettings,
     GroqSettings,
     LLMProviderSettings,
     SIPProviderSettings,
@@ -121,10 +122,36 @@ def build_llm(
         backend = "livekit" if use_inference else "openai"
 
     if backend == "groq" and groq is not None:
-        return openai.LLM(
-            api_key=groq.api_key,
-            base_url=groq.base_url,
-            model=groq.llm_model,
+        # Free tier is capped at ~8k tokens/minute *per model*, and a burst of
+        # turns can hit it (the SDK would then retry for 5+ seconds of dead
+        # air). Fall through to another Groq model, which has its own bucket,
+        # instead of making the caller wait.
+        models = [groq.llm_model]
+        for candidate in ("openai/gpt-oss-120b", "openai/gpt-oss-20b"):
+            if candidate not in models:
+                models.append(candidate)
+        instances = []
+        for model in models:
+            # gpt-oss is a reasoning model: at the default effort it spends
+            # ~0.75 s thinking before the first spoken word. "low" is enough
+            # for a two-sentence reply and brings that down to ~0.3 s.
+            extra = {"reasoning_effort": "low"} if "gpt-oss" in model else {}
+            instances.append(
+                openai.LLM(
+                    api_key=groq.api_key,
+                    base_url=groq.base_url,
+                    model=model,
+                    max_retries=0,
+                    **extra,
+                )
+            )
+        if len(instances) == 1:
+            return instances[0]
+        return livekit_llm.FallbackAdapter(
+            instances,
+            attempt_timeout=3.0,
+            max_retry_per_llm=0,
+            retry_interval=0.2,
         )
 
     if backend == "livekit":
@@ -148,17 +175,32 @@ def build_tts(
     livekit_api_key: str | None = None,
     livekit_api_secret: str | None = None,
     voice: str | None = None,
+    fish: "FishSettings | None" = None,
 ) -> livekit_tts.TTS:
     """Build multilingual TTS.
 
-    ``edge`` is keyless and free (Microsoft Edge neural voices), ``livekit``
-    routes through LiveKit Cloud inference, and ``cartesia`` uses a Cartesia
-    key.
+    ``edge`` is keyless and free (Microsoft Edge neural voices), ``fish`` uses
+    a Fish Audio key, ``livekit`` routes through LiveKit Cloud inference, and
+    ``cartesia`` uses a Cartesia key.
     """
     # Voice is what the caller hears first, so `auto` must never land on
     # metered inference: exhausted credits make the agent join and stay silent.
     requested = (provider or "auto").strip().lower()
     backend = "edge" if requested in {"", "auto"} else requested
+
+    if backend == "fish":
+        from .tts_fish import FishTTS
+
+        if fish is None or not fish.api_key:
+            logger.warning("FISH_API_KEY missing - using the free edge-tts voice")
+            backend = "edge"
+        else:
+            return FishTTS(
+                api_key=fish.api_key,
+                model=fish.model,
+                reference_id=fish.reference_id,
+                base_url=fish.base_url,
+            )
 
     if backend == "edge":
         from .tts_edge import EdgeTTS
@@ -207,6 +249,7 @@ def build_all_plugins(
     livekit_api_key: str | None = None,
     livekit_api_secret: str | None = None,
     groq: GroqSettings | None = None,
+    fish: FishSettings | None = None,
 ) -> dict[str, object]:
     """Build every plugin and return them keyed by name."""
     inference_kwargs = {
@@ -222,6 +265,7 @@ def build_all_plugins(
             tts_settings,
             provider=agent_settings.tts_provider,
             voice=agent_settings.edge_tts_voice,
+            fish=fish,
             **{k: v for k, v in inference_kwargs.items() if k != "groq"},
         ),
         "vad": build_vad(),
