@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
 import os
 import secrets
+import subprocess
+import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,6 +20,29 @@ from pydantic import BaseModel
 
 from .discord_bridge import run_bridge
 
+logger = logging.getLogger("calling_agent.dashboard")
+
+# Neither uvicorn nor Render configures the app's own loggers; without this the
+# bridge's INFO lines (agent audio frames, caller capture) vanish from the log.
+_LOG_LEVEL = getattr(logging, os.getenv("LOG_LEVEL", "info").upper(), logging.INFO)
+_app_logger = logging.getLogger("calling_agent")
+_app_logger.setLevel(_LOG_LEVEL)
+if not _app_logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+    )
+    _app_logger.addHandler(_handler)
+    _app_logger.propagate = False
+
+# Local runs keep credentials in the repo-root .env (Render injects env vars,
+# where this is a no-op).
+_ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
+if _ENV_FILE.is_file():
+    from dotenv import load_dotenv
+
+    load_dotenv(_ENV_FILE)
+
 COOKIE_NAME = "calling_agent_dashboard"
 COOKIE_MAX_AGE = 8 * 60 * 60
 REQUIRED_ENV = (
@@ -26,6 +52,94 @@ REQUIRED_ENV = (
     "LIVEKIT_API_KEY",
     "LIVEKIT_API_SECRET",
 )
+
+# The dashboard only bridges audio; the thing that actually speaks is the
+# LiveKit agent worker. Without a registered worker the bot joins the voice
+# channel and stays silent, so the dashboard supervises one itself.
+_worker_process: subprocess.Popen[bytes] | None = None
+_worker_restarts = 0
+_worker_shutting_down = False
+
+
+def _worker_autostart_enabled() -> bool:
+    value = os.getenv("AGENT_WORKER_AUTOSTART", "1").strip().lower()
+    return value not in {"0", "false", "no", "off"}
+
+
+def _worker_env() -> dict[str, str]:
+    env = os.environ.copy()
+    # The worker and the bridge share the same LiveKit project credentials, so
+    # default to LiveKit Cloud inference instead of requiring provider keys.
+    env.setdefault("AGENT_USE_LIVEKIT_INFERENCE", "true")
+    env["PYTHONUNBUFFERED"] = "1"
+    return env
+
+
+def _spawn_worker() -> subprocess.Popen[bytes]:
+    command = [sys.executable, "-u", "-m", "calling_agent.entrypoint", "start"]
+    logger.info("starting LiveKit agent worker: %s", " ".join(command))
+    # stdout/stderr stay attached to the dashboard so Render's log stream shows
+    # worker output next to bridge output.
+    return subprocess.Popen(command, env=_worker_env(), cwd=os.getcwd())
+
+
+async def _supervise_worker() -> None:
+    """Keep one agent worker process registered with LiveKit."""
+    global _worker_process, _worker_restarts
+    delay = 5.0
+    while not _worker_shutting_down:
+        process = _worker_process
+        if process is not None and process.poll() is not None:
+            _worker_restarts += 1
+            logger.warning(
+                "agent worker exited (code %s, restart #%d) — retrying in %.0fs",
+                process.returncode,
+                _worker_restarts,
+                delay,
+            )
+            await asyncio.sleep(delay)
+            if _worker_shutting_down:
+                return
+            delay = min(delay * 2, 60.0)
+            _worker_process = None
+        if _worker_process is None:
+            try:
+                _worker_process = _spawn_worker()
+            except Exception:
+                logger.exception("could not start the LiveKit agent worker")
+                _worker_process = None
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 60.0)
+                continue
+            delay = 5.0
+        await asyncio.sleep(3)
+
+
+def _stop_worker() -> None:
+    global _worker_process
+    process = _worker_process
+    _worker_process = None
+    if process is None or process.poll() is not None:
+        return
+    logger.info("stopping LiveKit agent worker (pid=%s)", process.pid)
+    try:
+        process.terminate()
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+    except Exception:
+        logger.debug("agent worker shutdown failed", exc_info=True)
+
+
+def agent_worker_snapshot() -> dict[str, Any]:
+    process = _worker_process
+    running = bool(process is not None and process.poll() is None)
+    return {
+        "running": running,
+        "pid": process.pid if running and process is not None else None,
+        "restarts": _worker_restarts,
+        "autostart": _worker_autostart_enabled(),
+    }
 
 
 class LoginRequest(BaseModel):
@@ -81,6 +195,7 @@ class BridgeController:
             "channel_id": channel_id or None,
             "retry_after": retry_after,
             "updated_at": self.updated_at,
+            "agent_worker": agent_worker_snapshot(),
         }
 
     async def start(self) -> dict[str, Any]:
@@ -121,9 +236,10 @@ class BridgeController:
                 run_bridge(channel_id, status_callback=self.update),
                 name="discord-bridge-runtime",
             )
-            # Keep a controller-level deadline so a stalled cleanup inside
-            # the Discord client cannot leave the dashboard stuck at Starting.
-            await asyncio.wait_for(asyncio.shield(bridge_task), timeout=95)
+            # A healthy bridge stays connected for the whole call. Only the
+            # startup path is time-boxed (see the watchdog in start()); giving
+            # the bridge itself a 95 s deadline used to tear down working calls.
+            await bridge_task
         except asyncio.CancelledError:
             if bridge_task is not None and not bridge_task.done():
                 bridge_task.cancel()
@@ -213,8 +329,22 @@ def _require_session(request: Request) -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    yield
-    await controller.stop()
+    global _worker_shutting_down
+    _worker_shutting_down = False
+    supervisor: asyncio.Task[None] | None = None
+    if _worker_autostart_enabled():
+        supervisor = asyncio.create_task(_supervise_worker(), name="agent-worker-supervisor")
+    else:
+        logger.info("agent worker autostart disabled (AGENT_WORKER_AUTOSTART=0)")
+    try:
+        yield
+    finally:
+        _worker_shutting_down = True
+        await controller.stop()
+        if supervisor is not None:
+            supervisor.cancel()
+            await asyncio.wait({supervisor}, timeout=3)
+        _stop_worker()
 
 
 app = FastAPI(title="Calling Agent Dashboard", docs_url=None, redoc_url=None, lifespan=lifespan)

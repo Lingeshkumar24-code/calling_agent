@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from livekit.agents import llm as livekit_llm
 from livekit.agents import stt as livekit_stt
 from livekit.agents import tts as livekit_tts
@@ -11,26 +13,61 @@ from livekit.plugins import cartesia, deepgram, openai, silero
 
 from .config import (
     AgentSettings,
+    GroqSettings,
     LLMProviderSettings,
     SIPProviderSettings,
     STTProviderSettings,
     TTSProviderSettings,
 )
 
+logger = logging.getLogger("calling_agent.plugins")
+
+
+def _resolve_provider(requested: str | None, *, use_inference: bool, fallback: str) -> str:
+    """Turn ``auto`` into a concrete backend for the current credentials."""
+    value = (requested or "auto").strip().lower()
+    if value in {"", "auto"}:
+        return "livekit" if use_inference else fallback
+    return value
+
 
 def build_stt(
     settings: STTProviderSettings,
     *,
+    provider: str | None = "auto",
     use_inference: bool = False,
     livekit_api_key: str | None = None,
     livekit_api_secret: str | None = None,
+    groq: GroqSettings | None = None,
 ) -> livekit_stt.STT:
-    """Build Deepgram STT configured for global + Indian multilingual recognition.
+    """Build multilingual STT.
 
-    When ``use_inference`` is set, requests are routed through LiveKit Cloud
-    inference so no separate Deepgram key is needed.
+    ``livekit`` routes through LiveKit Cloud inference (no separate key),
+    ``groq`` uses Groq's free Whisper endpoint through the OpenAI-compatible
+    plugin, and ``deepgram`` uses a Deepgram key.
     """
-    if use_inference:
+    backend = _resolve_provider(provider, use_inference=use_inference, fallback="deepgram")
+    auto = (provider or "auto").strip().lower() == "auto"
+    if backend == "livekit" and auto and groq is not None and groq.api_key:
+        # Free first: a Groq key beats burned-out inference credits.
+        backend = "groq"
+    if backend == "groq" and (groq is None or not groq.api_key):
+        logger.warning("GROQ_API_KEY missing - falling back to LiveKit inference")
+        backend = "livekit" if use_inference else "deepgram"
+
+    if backend == "groq" and groq is not None:
+        language = settings.language or "multi"
+        # Whisper expects an ISO-639-1 code; "multi" means let it auto-detect.
+        auto_detect = language == "multi"
+        return openai.STT(
+            api_key=groq.api_key,
+            base_url=groq.base_url,
+            model=groq.stt_model,
+            detect_language=auto_detect,
+            language="en" if auto_detect else language.split("-")[0],
+        )
+
+    if backend == "livekit":
         from livekit.agents import inference
 
         kwargs: dict[str, object] = {"model": "deepgram/nova-3"}
@@ -52,16 +89,36 @@ def build_stt(
 def build_llm(
     settings: LLMProviderSettings,
     *,
+    provider: str | None = "auto",
     use_inference: bool = False,
     livekit_api_key: str | None = None,
     livekit_api_secret: str | None = None,
+    groq: GroqSettings | None = None,
 ) -> livekit_llm.LLM:
-    """Build the OpenAI / declared API LLM plugin.
+    """Build the chat LLM.
 
-    When ``use_inference`` is set, requests are routed through LiveKit Cloud
-    inference so no separate OpenAI key is needed.
+    ``groq`` uses Groq's free OpenAI-compatible endpoint, ``livekit`` routes
+    through LiveKit Cloud inference, and ``openai`` uses an OpenAI key.
     """
-    if use_inference:
+    backend = _resolve_provider(provider, use_inference=use_inference, fallback="openai")
+    auto = (provider or "auto").strip().lower() == "auto"
+    if backend == "livekit" and auto and groq is not None and groq.api_key:
+        # Free first: a Groq key beats burned-out inference credits.
+        backend = "groq"
+    if backend == "groq" and (groq is None or not groq.api_key):
+        # Keep the worker alive so the greeting still plays; switch to the
+        # next available backend instead of failing the whole call.
+        logger.warning("GROQ_API_KEY missing - falling back to LiveKit inference")
+        backend = "livekit" if use_inference else "openai"
+
+    if backend == "groq" and groq is not None:
+        return openai.LLM(
+            api_key=groq.api_key,
+            base_url=groq.base_url,
+            model=groq.llm_model,
+        )
+
+    if backend == "livekit":
         from livekit.agents import inference
 
         kwargs: dict[str, object] = {"model": "openai/gpt-4o-mini"}
@@ -77,16 +134,26 @@ def build_llm(
 def build_tts(
     settings: TTSProviderSettings,
     *,
+    provider: str | None = "auto",
     use_inference: bool = False,
     livekit_api_key: str | None = None,
     livekit_api_secret: str | None = None,
+    voice: str | None = None,
 ) -> livekit_tts.TTS:
-    """Build Cartesia Sonic multilingual TTS plugin.
+    """Build multilingual TTS.
 
-    When ``use_inference`` is set, requests are routed through LiveKit Cloud
-    inference so no separate Cartesia key is needed.
+    ``edge`` is keyless and free (Microsoft Edge neural voices), ``livekit``
+    routes through LiveKit Cloud inference, and ``cartesia`` uses a Cartesia
+    key.
     """
-    if use_inference:
+    backend = _resolve_provider(provider, use_inference=use_inference, fallback="cartesia")
+
+    if backend == "edge":
+        from .tts_edge import EdgeTTS
+
+        return EdgeTTS(voice=voice or settings.voice_id or "en-US-AvaMultilingualNeural")
+
+    if backend == "livekit":
         from livekit.agents import inference
 
         kwargs: dict[str, object] = {"model": "cartesia/sonic-2"}
@@ -125,17 +192,24 @@ def build_all_plugins(
     use_livekit_inference: bool = False,
     livekit_api_key: str | None = None,
     livekit_api_secret: str | None = None,
+    groq: GroqSettings | None = None,
 ) -> dict[str, object]:
     """Build every plugin and return them keyed by name."""
     inference_kwargs = {
         "use_inference": use_livekit_inference,
         "livekit_api_key": livekit_api_key,
         "livekit_api_secret": livekit_api_secret,
+        "groq": groq,
     }
     plugins: dict[str, object] = {
-        "stt": build_stt(stt_settings, **inference_kwargs),
-        "llm": build_llm(llm_settings, **inference_kwargs),
-        "tts": build_tts(tts_settings, **inference_kwargs),
+        "stt": build_stt(stt_settings, provider=agent_settings.stt_provider, **inference_kwargs),
+        "llm": build_llm(llm_settings, provider=agent_settings.llm_provider, **inference_kwargs),
+        "tts": build_tts(
+            tts_settings,
+            provider=agent_settings.tts_provider,
+            voice=agent_settings.edge_tts_voice,
+            **{k: v for k, v in inference_kwargs.items() if k != "groq"},
+        ),
         "vad": build_vad(),
     }
     plugins["sip_configured"] = bool(sip_settings.trunk_id)

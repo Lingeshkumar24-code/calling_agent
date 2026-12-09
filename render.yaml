@@ -22,3 +22,18 @@ services:
         sync: false
       - key: LIVEKIT_API_SECRET
         sync: false
+      - key: AGENT_USE_LIVEKIT_INFERENCE
+        value: "true"
+      - key: AGENT_WORKER_AUTOSTART
+        value: "true"
+      # LiveKit Cloud inference credits are metered and run out; these free
+      # backends keep the agent talking without a card:
+      #   TTS -> edge-tts (keyless)   LLM+STT -> Groq free tier (one key)
+      - key: AGENT_TTS_PROVIDER
+        value: "edge"
+      - key: AGENT_LLM_PROVIDER
+        value: "groq"
+      - key: AGENT_STT_PROVIDER
+        value: "groq"
+      - key: GROQ_API_KEY
+        sync: false

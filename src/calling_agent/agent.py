@@ -465,18 +465,24 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     agent = CallingAgent(
         stt=build_stt(
             settings.stt,
+            provider=settings.agent.stt_provider,
             use_inference=settings.agent.use_livekit_inference,
             livekit_api_key=settings.livekit.api_key,
             livekit_api_secret=settings.livekit.api_secret,
+            groq=settings.groq,
         ),  # type: ignore[arg-type]
         llm=build_llm(
             settings.llm,
+            provider=settings.agent.llm_provider,
             use_inference=settings.agent.use_livekit_inference,
             livekit_api_key=settings.livekit.api_key,
             livekit_api_secret=settings.livekit.api_secret,
+            groq=settings.groq,
         ),  # type: ignore[arg-type]
         tts=build_tts(
             settings.tts,
+            provider=settings.agent.tts_provider,
+            voice=settings.agent.edge_tts_voice,
             use_inference=settings.agent.use_livekit_inference,
             livekit_api_key=settings.livekit.api_key,
             livekit_api_secret=settings.livekit.api_secret,

@@ -41,6 +41,21 @@ class LiveKitSettings(BaseSettings):
     )
 
 
+class GroqSettings(BaseSettings):
+    """Groq free-tier settings (OpenAI-compatible LLM + Whisper STT, no card)."""
+
+    api_key: str = Field("", description="Groq API key (free tier, no credit card)")
+    base_url: str = Field(
+        "https://api.groq.com/openai/v1", description="Groq OpenAI-compatible endpoint"
+    )
+    llm_model: str = Field("llama-3.3-70b-versatile", description="Groq chat model")
+    stt_model: str = Field("whisper-large-v3-turbo", description="Groq Whisper model")
+
+    model_config = SettingsConfigDict(
+        env_prefix="GROQ_", env_file=".env", env_file_encoding="utf-8", extra="ignore"
+    )
+
+
 class LLMProviderSettings(BaseSettings):
     """LLM (OpenAI / declared API) provider settings."""
 
@@ -169,6 +184,25 @@ class AgentSettings(BaseSettings):
             "per-provider API keys (uses the project's LIVEKIT_* credentials)"
         ),
     )
+    llm_provider: str = Field(
+        "auto",
+        description="LLM backend: auto | livekit | openai | groq",
+    )
+    stt_provider: str = Field(
+        "auto",
+        description="STT backend: auto | livekit | deepgram | groq",
+    )
+    tts_provider: str = Field(
+        "auto",
+        description="TTS backend: auto | livekit | cartesia | edge (edge needs no key)",
+    )
+    edge_tts_voice: str = Field(
+        "en-US-AvaMultilingualNeural",
+        description=(
+            "edge-tts voice. Ava/Andrew Multilingual speak English plus Indian "
+            "languages; use e.g. en-IN-NeerjaNeural for English-only."
+        ),
+    )
 
     model_config = SettingsConfigDict(
         env_prefix="AGENT_", env_file=".env", env_file_encoding="utf-8", extra="ignore"
@@ -183,6 +217,7 @@ class Settings(BaseSettings):
     stt: STTProviderSettings = Field(default_factory=STTProviderSettings)  # type: ignore[arg-type]
     tts: TTSProviderSettings = Field(default_factory=TTSProviderSettings)  # type: ignore[arg-type]
     sip: SIPProviderSettings = Field(default_factory=SIPProviderSettings)
+    groq: GroqSettings = Field(default_factory=GroqSettings)
     affect: AffectSettings = Field(default_factory=AffectSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)
     agent: AgentSettings = Field(default_factory=AgentSettings)
