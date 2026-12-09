@@ -48,6 +48,7 @@ from calling_agent.paralinguistics import (  # noqa: E402
     preprocess_8khz_telephony,
 )
 from calling_agent.phone import validate_e164  # noqa: E402
+from calling_agent.agent import _reply_has_foreign_indic_script  # noqa: E402
 
 
 class TestProductionVoiceAwareWorkflow(unittest.TestCase):
@@ -102,6 +103,16 @@ class TestProductionVoiceAwareWorkflow(unittest.TestCase):
         # Latin transliteration can use the recognizer's detected language.
         self.assertEqual(detect_script_language("namaskara", stt_language="kn-IN"), "kn")
         self.assertEqual(detect_script_language("namaskara", stt_language="te"), "te")
+        # Audio language metadata overrides a neighboring-script ASR mistake.
+        self.assertEqual(detect_script_language("మీరు చెప్పింది", stt_language="kn"), "kn")
+
+    def test_reply_script_guard_rejects_wrong_or_mixed_language(self) -> None:
+        telugu = "మీరు చెప్పిన విషయం నాకు అర్థమైంది. నేను సహాయం చేస్తాను."
+        tamil_with_hindi = "உங்கள் கேள்வி புரிகிறது। मैं आपकी मदद करूँगा।"
+        tamil = "உங்கள் கேள்வி புரிகிறது. நான் உதவி செய்கிறேன்."
+        self.assertTrue(_reply_has_foreign_indic_script(telugu, "kn"))
+        self.assertTrue(_reply_has_foreign_indic_script(tamil_with_hindi, "ta"))
+        self.assertFalse(_reply_has_foreign_indic_script(tamil, "ta"))
 
     def test_multilingual_policy_kb_and_pre_tts_guardrail(self) -> None:
         kb = PolicyKB()

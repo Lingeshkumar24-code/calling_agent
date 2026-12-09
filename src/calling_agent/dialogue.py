@@ -109,6 +109,18 @@ def detect_script_language(
     text: str, default: str = "en", *, stt_language: str | None = None
 ) -> str:
     """Detect Indian or global language from Unicode script & Hinglish cues."""
+    normalized_stt = ""
+    if stt_language:
+        normalized_stt = stt_language.lower().replace("_", "-").split("-")[0]
+        aliases = {
+            "mar": "mr", "hin": "hi", "kan": "kn", "tel": "te",
+            "tam": "ta", "mal": "ml", "ben": "bn", "guj": "gu",
+        }
+        normalized_stt = aliases.get(normalized_stt, normalized_stt)
+        # Whisper's language detector analyzes the audio itself. Prefer that
+        # signal when a transcript came out in a neighboring Indic script.
+        if normalized_stt in {"en", "hi", "kn", "te", "ta", "ml", "bn", "gu", "mr"}:
+            return normalized_stt
     script_counts: dict[str, int] = {}
     for ch in text:
         code = ord(ch)
@@ -154,12 +166,6 @@ def detect_script_language(
         return next(iter(tied))
     if re.search(r"\b(nahi|paise|baat|madad|kal|karunga|chahiye|insaan)\b", text, re.I):
         return "hi"
-    if stt_language:
-        normalized = stt_language.lower().replace("_", "-").split("-")[0]
-        aliases = {"mar": "hi", "hin": "hi", "kan": "kn", "tel": "te", "tam": "ta", "mal": "ml", "ben": "bn", "guj": "gu"}
-        normalized = aliases.get(normalized, normalized)
-        if normalized in {"en", "hi", "kn", "te", "ta", "ml", "bn", "gu", "mr"}:
-            return normalized
     return default
 
 

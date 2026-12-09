@@ -132,6 +132,36 @@ def _correct_reply(reply: str, lang: str) -> str:
     return corrected
 
 
+_INDIC_SCRIPT_RANGES = {
+    "hi": ((0x0900, 0x097F),),
+    "bn": ((0x0980, 0x09FF),),
+    "gu": ((0x0A80, 0x0AFF),),
+    "ta": ((0x0B80, 0x0BFF),),
+    "te": ((0x0C00, 0x0C7F),),
+    "kn": ((0x0C80, 0x0CFF),),
+    "ml": ((0x0D00, 0x0D7F),),
+}
+
+
+def _reply_has_foreign_indic_script(text: str, language: str) -> bool:
+    """Reject output that materially mixes another Indic script into the reply."""
+    counts = {code: 0 for code in _INDIC_SCRIPT_RANGES}
+    for char in text:
+        point = ord(char)
+        for code, ranges in _INDIC_SCRIPT_RANGES.items():
+            if any(low <= point <= high for low, high in ranges):
+                counts[code] += 1
+                break
+    total = sum(counts.values())
+    if total < 4:
+        return False
+    target = counts.get(language, 0)
+    foreign = total - target
+    # Small names or quoted words can appear in a second script. Anything
+    # beyond a few characters or 8% of Indic text is a mixed-language reply.
+    return foreign >= 4 and foreign / total >= 0.08
+
+
 def _pop_sentence(text: str) -> tuple[str | None, str]:
     """Split off the first finished sentence, or return ``(None, text)``.
 
@@ -261,6 +291,7 @@ class CallingAgent(Agent):
         self._caller_identity: Optional[str] = None
         # Kept so an empty model reply can still apologise in the caller's language.
         self._last_language = "en"
+        self._stt_languages: dict[str, str] = {}
         self._session: Optional[AgentSession] = None
         self._memory = memory or CallMemory()
         self._memory_key: Optional[str] = None
@@ -531,8 +562,11 @@ class CallingAgent(Agent):
         # text is the ground truth for what language the caller used.
         self._last_language = detect_script_language(
             transcript,
-            stt_language=getattr(new_message, "language", None)
-            or getattr(new_message, "language_id", None),
+            stt_language=(
+                self._stt_languages.pop(new_message.id, None)
+                or getattr(new_message, "language", None)
+                or getattr(new_message, "language_id", None)
+            ),
         )[:2]
         await self._apply_turn_instructions()
 
@@ -625,6 +659,45 @@ class CallingAgent(Agent):
                 "LLM returned no usable text; apologising in %s",
                 self._last_language,
             )
+
+        if _reply_has_foreign_indic_script(reply, self._last_language):
+            language_name = _LANGUAGE_NAMES.get(self._last_language, "English")
+            logger.warning(
+                "Rejecting mixed-script LLM output for %s; requesting one corrected draft",
+                self._last_language,
+            )
+            retry_ctx = chat_ctx.copy()
+            retry_ctx.add_message(
+                role="system",
+                content=(
+                    f"LANGUAGE CORRECTION: The previous draft used another language. "
+                    f"Write the entire answer only in {language_name} ({self._last_language}), "
+                    "using its native script. Do not include Hindi or any other Indian "
+                    "language. Preserve the answer's meaning and keep it to two short sentences."
+                ),
+            )
+            retry_draft: list[str] = []
+            try:
+                async for chunk in Agent.default.llm_node(
+                    self, retry_ctx, tools, model_settings  # type: ignore[arg-type]
+                ):
+                    if isinstance(chunk, str):
+                        retry_draft.append(chunk)
+                    elif isinstance(chunk, llm.ChatChunk) and chunk.delta:
+                        retry_draft.append(chunk.delta.content or "")
+            except Exception as exc:
+                logger.warning("Language correction retry failed: %s", str(exc)[:160])
+            retried = "".join(retry_draft).strip()
+            if retried and not _reply_has_foreign_indic_script(retried, self._last_language):
+                reply = retried
+            else:
+                # A short localized clarification is safer than speaking a
+                # confidently wrong or mixed-language answer to the caller.
+                reply = _empty_reply_fallback(self._last_language)
+                logger.warning(
+                    "LLM repeated mixed-language output; using %s clarification",
+                    self._last_language,
+                )
 
         if safety is not None:
             reply, allowed, reason = enforce_reply_guardrail(
@@ -846,6 +919,23 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         elif kind == "STTMetrics":
             logger.info(
                 "latency stt total=%.2fs audio=%.2fs", metric.duration, metric.audio_duration
+            )
+
+    @session.on("user_input_transcribed")
+    def _on_user_input_transcribed(event: object) -> None:
+        """Retain recognizer language metadata for the matching final turn."""
+        if not getattr(event, "is_final", False):
+            return
+        item_id = getattr(event, "item_id", None)
+        language = getattr(event, "language", None)
+        transcript = getattr(event, "transcript", "")
+        if item_id and language:
+            agent._stt_languages[item_id] = str(language)
+        if transcript:
+            logger.info(
+                "Final STT transcript | detected_language=%s | text=%r",
+                language or "not-provided",
+                transcript[:100],
             )
 
     await session.start(
