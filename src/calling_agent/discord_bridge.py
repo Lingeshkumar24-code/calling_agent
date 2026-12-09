@@ -178,6 +178,7 @@ async def run_bridge(
 
     loop = asyncio.get_running_loop()
     bridge_ready = asyncio.Event()
+    voice_joined = asyncio.Event()
 
     # LiveKit side
     lk_room = rtc.Room() if not discover else None
@@ -209,6 +210,8 @@ async def run_bridge(
 
     def _on_participant_connected(participant) -> None:
         logger.info("LiveKit participant joined room %s: %s", room_name, participant.identity)
+        if participant.identity.startswith("agent-"):
+            _report_status("connected", "The agent is live — speak in the voice channel.")
 
     async def _wait_for_audience(voice, channel, timeout: float = 60.0) -> None:
         """Block until a human is present and Discord can encrypt outgoing audio.
@@ -220,7 +223,7 @@ async def run_bridge(
         """
         reported = False
         while True:
-            if voice is None or not voice.is_connected():
+            if voice is None or not voice.is_connected() or client.is_closed():
                 return
             humans = [m.display_name for m in channel.members if not m.bot]
             if humans:
@@ -435,6 +438,9 @@ async def run_bridge(
         voice = await channel.connect(
             cls=voice_recv.VoiceRecvClient, self_deaf=False, self_mute=False
         )
+        # Discord connectivity is established here; waiting for a human to join
+        # afterwards is normal, not a startup failure.
+        voice_joined.set()
         try:
             # Discord drops the bot's outgoing audio until its DAVE/E2EE
             # session is active, and that session only completes once another
@@ -593,7 +599,7 @@ async def run_bridge(
     ready_waiter: asyncio.Task[bool] | None = None
     try:
         if not discover:
-            ready_waiter = asyncio.create_task(bridge_ready.wait(), name="discord-bridge-ready")
+            ready_waiter = asyncio.create_task(voice_joined.wait(), name="discord-voice-joined")
             done, _ = await asyncio.wait(
                 {client_task, ready_waiter},
                 timeout=90,
