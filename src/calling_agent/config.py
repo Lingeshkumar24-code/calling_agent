@@ -48,7 +48,7 @@ class GroqSettings(BaseSettings):
     base_url: str = Field(
         "https://api.groq.com/openai/v1", description="Groq OpenAI-compatible endpoint"
     )
-    llm_model: str = Field("llama-3.3-70b-versatile", description="Groq chat model")
+    llm_model: str = Field("openai/gpt-oss-120b", description="Groq chat model")
     stt_model: str = Field("whisper-large-v3-turbo", description="Groq Whisper model")
 
     model_config = SettingsConfigDict(
