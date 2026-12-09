@@ -564,15 +564,23 @@ class CallingAgent(Agent):
             return
 
         draft: list[str] = []
-        async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):  # type: ignore[arg-type]
-            delta = ""
-            if isinstance(chunk, str):
-                delta = chunk
-            elif isinstance(chunk, llm.ChatChunk) and chunk.delta:
-                delta = chunk.delta.content or ""
-            if not delta:
-                continue
-            draft.append(delta)
+        try:
+            async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):  # type: ignore[arg-type]
+                delta = ""
+                if isinstance(chunk, str):
+                    delta = chunk
+                elif isinstance(chunk, llm.ChatChunk) and chunk.delta:
+                    delta = chunk.delta.content or ""
+                if not delta:
+                    continue
+                draft.append(delta)
+        except Exception as exc:
+            # Both OpenRouter and Groq can be rate-limited. Never leave the
+            # caller in silence - apologise in their language instead.
+            logger.warning(
+                "LLM call failed: %s; replying in caller language",
+                str(exc)[:200],
+            )
 
         reply = "".join(draft).strip()
         first_at = time.monotonic() - t0
