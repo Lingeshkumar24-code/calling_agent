@@ -16,6 +16,7 @@ from .config import (
     FishSettings,
     GroqSettings,
     LLMProviderSettings,
+    OpenRouterSettings,
     SIPProviderSettings,
     STTProviderSettings,
     TTSProviderSettings,
@@ -104,11 +105,14 @@ def build_llm(
     livekit_api_key: str | None = None,
     livekit_api_secret: str | None = None,
     groq: GroqSettings | None = None,
+    openrouter: OpenRouterSettings | None = None,
 ) -> livekit_llm.LLM:
     """Build the chat LLM.
 
-    ``groq`` uses Groq's free OpenAI-compatible endpoint, ``livekit`` routes
-    through LiveKit Cloud inference, and ``openai`` uses an OpenAI key.
+    ``groq`` uses Groq's free OpenAI-compatible endpoint, ``openrouter`` uses
+    OpenRouter's free models (e.g. google/gemma-4-26b-a4b-it:free),
+    ``livekit`` routes through LiveKit Cloud inference, and ``openai`` uses
+    an OpenAI key.
     """
     backend = _resolve_provider(provider, use_inference=use_inference, fallback="openai")
     auto = (provider or "auto").strip().lower() == "auto"
@@ -118,8 +122,41 @@ def build_llm(
     if backend == "groq" and (groq is None or not groq.api_key):
         # Keep the worker alive so the greeting still plays; switch to the
         # next available backend instead of failing the whole call.
-        logger.warning("GROQ_API_KEY missing - falling back to LiveKit inference")
-        backend = "livekit" if use_inference else "openai"
+        logger.warning("GROQ_API_KEY missing - falling back to OpenRouter inference")
+        backend = "openrouter" if (openrouter and openrouter.api_key) else ("livekit" if use_inference else "openai")
+    if backend == "openrouter" and (openrouter is None or not openrouter.api_key):
+        logger.warning("OPENROUTER_API_KEY missing - falling back to Groq inference")
+        backend = "groq" if (groq and groq.api_key) else ("livekit" if use_inference else "openai")
+
+    if backend == "openrouter" and openrouter is not None:
+        # OpenRouter is OpenAI-compatible; route through the openai plugin with
+        # the OpenRouter base URL. A FallbackAdapter chains Groq and OpenRouter
+        # so a rate-limited model never leaves the caller in silence.
+        instances = [
+            openai.LLM(
+                api_key=openrouter.api_key,
+                base_url=openrouter.base_url,
+                model=openrouter.model,
+                max_retries=0,
+            )
+        ]
+        if groq is not None and groq.api_key:
+            instances.append(
+                openai.LLM(
+                    api_key=groq.api_key,
+                    base_url=groq.base_url,
+                    model=groq.llm_model,
+                    max_retries=0,
+                )
+            )
+        if len(instances) == 1:
+            return instances[0]
+        return livekit_llm.FallbackAdapter(
+            instances,
+            attempt_timeout=3.0,
+            max_retry_per_llm=0,
+            retry_interval=0.2,
+        )
 
     if backend == "groq" and groq is not None:
         # Free tier is capped at ~8k tokens/minute *per model*, and a burst of
@@ -249,6 +286,7 @@ def build_all_plugins(
     livekit_api_key: str | None = None,
     livekit_api_secret: str | None = None,
     groq: GroqSettings | None = None,
+    openrouter: OpenRouterSettings | None = None,
     fish: FishSettings | None = None,
 ) -> dict[str, object]:
     """Build every plugin and return them keyed by name."""
@@ -257,6 +295,7 @@ def build_all_plugins(
         "livekit_api_key": livekit_api_key,
         "livekit_api_secret": livekit_api_secret,
         "groq": groq,
+        "openrouter": openrouter,
     }
     plugins: dict[str, object] = {
         "stt": build_stt(stt_settings, provider=agent_settings.stt_provider, **inference_kwargs),

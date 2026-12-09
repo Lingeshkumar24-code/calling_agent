@@ -78,6 +78,26 @@ class GroqSettings(BaseSettings):
     )
 
 
+class OpenRouterSettings(BaseSettings):
+    """OpenRouter settings (OpenAI-compatible LLM, free models via OpenRouter)."""
+
+    api_key: str = Field("", description="OpenRouter API key (https://openrouter.ai/keys)")
+    base_url: str = Field(
+        "https://openrouter.ai/api/v1", description="OpenRouter OpenAI-compatible endpoint"
+    )
+    model: str = Field(
+        "google/gemma-4-26b-a4b-it:free",
+        description=(
+            "OpenRouter chat model. Gemma-4-26b-a4b-it:free is a strong free "
+            "model that answers quickly and handles Indian languages well."
+        ),
+    )
+
+    model_config = SettingsConfigDict(
+        env_prefix="OPENROUTER_", env_file=".env", env_file_encoding="utf-8", extra="ignore"
+    )
+
+
 class FishSettings(BaseSettings):
     """Fish Audio TTS settings (``s3-pro-free``, key required, no card)."""
 
@@ -240,7 +260,7 @@ class AgentSettings(BaseSettings):
     )
     llm_provider: str = Field(
         "auto",
-        description="LLM backend: auto | livekit | openai | groq",
+        description="LLM backend: auto | livekit | openai | groq | openrouter",
     )
     stt_provider: str = Field(
         "auto",
@@ -275,6 +295,7 @@ class Settings(BaseSettings):
     tts: TTSProviderSettings = Field(default_factory=TTSProviderSettings)  # type: ignore[arg-type]
     sip: SIPProviderSettings = Field(default_factory=SIPProviderSettings)
     groq: GroqSettings = Field(default_factory=GroqSettings)
+    openrouter: "OpenRouterSettings" = Field(default_factory=OpenRouterSettings)
     fish: "FishSettings" = Field(default_factory=lambda: FishSettings())
     affect: AffectSettings = Field(default_factory=AffectSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)

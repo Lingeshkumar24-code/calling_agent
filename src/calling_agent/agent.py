@@ -668,6 +668,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             livekit_api_key=settings.livekit.api_key,
             livekit_api_secret=settings.livekit.api_secret,
             groq=settings.groq,
+            openrouter=settings.openrouter,
         ),  # type: ignore[arg-type]
         tts=build_tts(
             settings.tts,
