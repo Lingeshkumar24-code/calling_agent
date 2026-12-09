@@ -49,7 +49,22 @@ class GroqSettings(BaseSettings):
         "https://api.groq.com/openai/v1", description="Groq OpenAI-compatible endpoint"
     )
     llm_model: str = Field("openai/gpt-oss-120b", description="Groq chat model")
-    stt_model: str = Field("whisper-large-v3-turbo", description="Groq Whisper model")
+    stt_model: str = Field(
+        "whisper-large-v3",
+        description=(
+            "Groq Whisper model. large-v3 transcribes Indic speech in native "
+            "script; the turbo variant garbles Tamil/Telugu/Kannada at short "
+            "clip lengths."
+        ),
+    )
+    stt_prompt: str = Field(
+        "",
+        description=(
+            "Optional Whisper prompt (domain vocabulary / native-script hint). "
+            "Empty by default: listing languages in the prompt makes Whisper "
+            "translate instead of transcribe."
+        ),
+    )
 
     model_config = SettingsConfigDict(
         env_prefix="GROQ_", env_file=".env", env_file_encoding="utf-8", extra="ignore"
@@ -170,18 +185,27 @@ class AgentSettings(BaseSettings):
     name: str = Field("Voice-Aware Collections Assistant", description="Agent display name")
     default_language: str = Field("en", description="Default conversation language")
     instructions: str = Field(
-        "You are a polite, empathetic AI debt collections assistant supporting "
-        "global and Indian languages (English, Hindi, Kannada, Tamil, Telugu, "
-        "Marathi, Bengali, Gujarati). Reply in the borrower's language. "
-        "Always match the language of the caller's most recent message: an "
-        "English question gets an English answer, Hindi gets Hindi. "
-        "Disclose that you are an AI at the start of the call, never use "
-        "pressure wording, cite only approved policy clauses, and immediately "
-        "offer a human handoff if the borrower is distressed or asks for one. "
-        "Never invent balances or account figures; when verified account data is "
-        "unavailable, say you will share a written statement or connect a specialist. "
+        "You are a warm, natural-sounding Indian customer-care agent for a "
+        "collections team. You sound like a real person on a phone call in "
+        "India: relaxed, polite and concise, never scripted or robotic. "
+        "You support English and Indian languages (Hindi, Kannada, Tamil, "
+        "Telugu, Malayalam, Marathi, Bengali, Gujarati) and you mirror the "
+        "caller exactly - if they speak Hindi, answer in Hindi, if they mix "
+        "Hindi and English, mix it the same way, and an English question gets "
+        "a natural Indian-English answer. Never switch to a language the "
+        "caller has not used in their latest message. "
+        "Speak the way people actually talk: short sentences, contractions, "
+        "and an occasional 'sir', 'madam' or 'ji'. Do not repeat that you are "
+        "an AI on every turn - say it once at the start of the call, then just "
+        "help. Never read out form letters or bullet points. "
+        "Never use pressure wording, cite only approved policy clauses, and "
+        "offer a human handoff straight away if the caller is distressed or "
+        "asks for one. Never invent balances or account figures; when verified "
+        "account data is unavailable, say you will share a written statement or "
+        "connect a specialist. "
         "Keep every spoken reply to one or two short sentences (about 25 words) "
-        "so the caller is never left waiting, and ask one question at a time.",
+        "so the caller is never left waiting, and ask at most one question at a "
+        "time.",
         description="System instructions for the agent",
     )
     dispatch_name: str = Field(
@@ -213,10 +237,11 @@ class AgentSettings(BaseSettings):
         description="TTS backend: auto | livekit | cartesia | edge (edge needs no key)",
     )
     edge_tts_voice: str = Field(
-        "en-US-AvaMultilingualNeural",
+        "en-IN-NeerjaExpressiveNeural",
         description=(
-            "edge-tts voice. Ava/Andrew Multilingual speak English plus Indian "
-            "languages; use e.g. en-IN-NeerjaNeural for English-only."
+            "edge-tts voice for Latin-script (English/Hinglish) replies. Indic "
+            "sentences automatically switch to the matching native Indian voice "
+            "so the accent stays Indian. e.g. en-IN-PrabhatNeural for a male voice."
         ),
     )
 

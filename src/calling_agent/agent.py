@@ -285,13 +285,13 @@ class CallingAgent(Agent):
             self.floor_controller.state = FloorState.SPEAKING
             returning = bool(self._memory_key and self._memory.has_history(self._memory_key))
             greeting = (
-                "Hello again. You are speaking with the AI collections assistant. "
-                "I still have our previous conversation on record, so we can pick up "
-                "where we left off. How can I help you today?"
+                "Hello again, this is the collections team. I still have our last "
+                "conversation on record, so shall we pick up where we left off?"
                 if returning
                 else (
-                    "Hello, you are speaking with an AI collections assistant. "
-                    "You can ask for a human specialist at any time. How can I help you today?"
+                    "Hello, this is the collections team. Just so you know, this "
+                    "call is handled by an AI, and you can ask for a human any "
+                    "time. How may I help you?"
                 )
             )
             await self._session.say(greeting)
@@ -561,12 +561,14 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     )
 
     session = AgentSession(
-        # Groq Whisper returns a final transcript in a few hundred ms, so a long
-        # endpointing window only adds dead air. 0.5-2.0 s keeps turns snappy
-        # while still letting slow speakers finish a sentence.
+        # Whisper needs the whole sentence, so ending the turn on the first
+        # 0.5 s gap split one complaint into three fragments and made the agent
+        # look slow and confused. "dynamic" starts at a natural 0.85 s (enough
+        # for a breath between sentences) and learns the caller's real pause
+        # length, so people who pause longer are not cut off.
         turn_handling=TurnHandlingOptions(
             turn_detection="vad",
-            endpointing=EndpointingOptions(mode="fixed", min_delay=0.5, max_delay=2.0),
+            endpointing=EndpointingOptions(mode="dynamic", min_delay=0.85, max_delay=2.5, alpha=0.85),
         ),
     )
     agent._session = session

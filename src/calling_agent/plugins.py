@@ -57,15 +57,24 @@ def build_stt(
 
     if backend == "groq" and groq is not None:
         language = settings.language or "multi"
-        # Whisper expects an ISO-639-1 code; "multi" means let it auto-detect.
+        # "multi" lets Whisper detect the language per request. Note that a
+        # detected language is not the same as a transcription hint: passing
+        # language="en" here would force English and ruin Indic transcription,
+        # so the hint is only sent when a single language was configured.
         auto_detect = language == "multi"
-        return openai.STT(
-            api_key=groq.api_key,
-            base_url=groq.base_url,
-            model=groq.stt_model,
-            detect_language=auto_detect,
-            language="en" if auto_detect else language.split("-")[0],
-        )
+        kwargs: dict[str, object] = {
+            "api_key": groq.api_key,
+            "base_url": groq.base_url,
+            "model": groq.stt_model,
+            "detect_language": auto_detect,
+            # Greedy decoding keeps short phone turns stable and repeatable.
+            "temperature": 0,
+        }
+        if not auto_detect:
+            kwargs["language"] = language.split("-")[0]
+        if groq.stt_prompt:
+            kwargs["prompt"] = groq.stt_prompt
+        return openai.STT(**kwargs)  # type: ignore[arg-type]
 
     if backend == "livekit":
         from livekit.agents import inference
@@ -154,7 +163,9 @@ def build_tts(
     if backend == "edge":
         from .tts_edge import EdgeTTS
 
-        return EdgeTTS(voice=voice or settings.voice_id or "en-US-AvaMultilingualNeural")
+        # EdgeTTS picks the Indian voice per script; only override it when a
+        # specific voice was configured.
+        return EdgeTTS(voice=voice or settings.voice_id or None)
 
     if backend == "livekit":
         from livekit.agents import inference

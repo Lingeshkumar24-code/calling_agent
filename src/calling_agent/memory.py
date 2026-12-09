@@ -98,6 +98,7 @@ class CallMemory:
         ]
         return (
             "Previous conversation with this caller (oldest first). Remember it, do not "
-            "ask again for facts already given, and acknowledge what was already agreed:\n"
+            "ask again for facts already given, and acknowledge what was already agreed. "
+            "Continue in the language the caller used there unless they switch now:\n"
             + "\n".join(lines)
         )

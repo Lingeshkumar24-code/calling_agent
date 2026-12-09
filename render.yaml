@@ -40,5 +40,11 @@ services:
         value: "groq"
       - key: AGENT_STT_PROVIDER
         value: "groq"
+      # Indian voice: en-IN-* for English/Hinglish, native voices per script.
+      - key: AGENT_EDGE_TTS_VOICE
+        value: "en-IN-NeerjaExpressiveNeural"
+      # large-v3 keeps Indic speech in native script (turbo garbles it).
+      - key: GROQ_STT_MODEL
+        value: "whisper-large-v3"
       - key: GROQ_API_KEY
         sync: false
