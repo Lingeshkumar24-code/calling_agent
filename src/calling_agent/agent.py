@@ -43,6 +43,7 @@ from .dialogue import (
     SimpleNLPAnalyzer,
     StreamBus,
     build_whisper_card,
+    detect_script_language,
     enforce_reply_guardrail,
     generate_post_call_report,
 )
@@ -517,7 +518,11 @@ class CallingAgent(Agent):
         self.floor_controller.state = FloorState.THINKING
         frame = self.audio_buffer.drain_frame(sample_rate_hz=8000)
         turn_result = self.evaluate_turn(transcript, frame)
-        self._last_language = (turn_result.language_id or "en")[:2]
+        # Use script-based language detection as the authoritative source.
+        # Whisper's language_id can confuse similar scripts (Kannada<->Telugu,
+        # Telugu<->Hindi), so detect_script_language on the actual transcript
+        # text is the ground truth for what language the caller used.
+        self._last_language = detect_script_language(transcript)[:2]
 
         logger.info(
             "Turn from %s | heard=%r | lang=%s | action=%s | handoff=%s | silence=%.1fs | cited=%s",
