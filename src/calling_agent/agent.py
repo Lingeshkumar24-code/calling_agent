@@ -109,12 +109,34 @@ def _pop_sentence(text: str) -> tuple[str | None, str]:
 
 
 def _trim_history(chat_ctx: llm.ChatContext) -> llm.ChatContext:
-    """Keep the system prompt plus the most recent turns only."""
+    """Keep only real user/assistant turns; discard AgentConfigUpdate etc.
+
+    Groq's free tier re-sends the whole chat every turn and has ~8k tokens/min.
+    Older turns are summarised by cross-call memory, so only the recent ones
+    matter. The context also carries AgentConfigUpdate items (no role, no
+    text_content); slicing those into the context used to crash the LLM node
+    or leave it with a half-finished turn, which made it emit one-word
+    fragments ("You", "I", "Is").
+    """
     items = list(chat_ctx.items)
-    if len(items) <= _MAX_HISTORY_ITEMS:
-        return chat_ctx
-    keep_head = 1 if items and getattr(items[0], "role", "") == "system" else 0
-    return llm.ChatContext(items=items[:keep_head] + items[-_MAX_HISTORY_ITEMS:])
+
+    # Separate system prompt from conversation items
+    system = [item for item in items if getattr(item, "role", "") == "system"][:1]
+
+    # Keep only genuine user/assistant messages
+    turns = [
+        item for item in items if getattr(item, "role", "") in ("user", "assistant")
+    ]
+    if len(turns) <= _MAX_HISTORY_ITEMS:
+        return llm.ChatContext(items=system + turns)
+
+    # Keep only the most recent _MAX_HISTORY_ITEMS turns
+    tail = turns[-_MAX_HISTORY_ITEMS:]
+    # Never start on a dangling assistant line – trim from the front until
+    # we hit a user message.
+    while tail and getattr(tail[0], "role", "") != "user":
+        tail.pop(0)
+    return llm.ChatContext(items=system + tail)
 
 # LiveKit data topic used by the demo page's text fallback (when no mic is available).
 TEXT_CHAT_TOPIC = "calling.chat"
