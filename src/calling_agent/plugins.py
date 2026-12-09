@@ -146,7 +146,10 @@ def build_tts(
     routes through LiveKit Cloud inference, and ``cartesia`` uses a Cartesia
     key.
     """
-    backend = _resolve_provider(provider, use_inference=use_inference, fallback="cartesia")
+    # Voice is what the caller hears first, so `auto` must never land on
+    # metered inference: exhausted credits make the agent join and stay silent.
+    requested = (provider or "auto").strip().lower()
+    backend = "edge" if requested in {"", "auto"} else requested
 
     if backend == "edge":
         from .tts_edge import EdgeTTS

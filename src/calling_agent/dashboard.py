@@ -72,9 +72,13 @@ def _worker_autostart_enabled() -> bool:
 
 def _worker_env() -> dict[str, str]:
     env = os.environ.copy()
-    # The worker and the bridge share the same LiveKit project credentials, so
-    # default to LiveKit Cloud inference instead of requiring provider keys.
-    env.setdefault("AGENT_USE_LIVEKIT_INFERENCE", "true")
+    # Never force metered LiveKit inference: when its credits run out the agent
+    # joins the call and cannot speak. Keyless/free backends are the default;
+    # an explicit env var (e.g. on Render) still wins.
+    env.setdefault("AGENT_USE_LIVEKIT_INFERENCE", "false")
+    env.setdefault("AGENT_TTS_PROVIDER", "edge")
+    env.setdefault("AGENT_STT_PROVIDER", "groq")
+    env.setdefault("AGENT_LLM_PROVIDER", "groq")
     env["PYTHONUNBUFFERED"] = "1"
     return env
 

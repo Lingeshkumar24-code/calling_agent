@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 import logging
+import time
 from typing import Optional
 
 from livekit import agents, rtc
@@ -53,6 +54,7 @@ from .paralinguistics import (
     SafetyDecision,
     SafetyEngine,
 )
+from .memory import CallMemory, memory_key
 from .phone import SIPPhone
 from .plugins import build_llm, build_stt, build_tts, build_vad
 
@@ -110,14 +112,16 @@ class CallingAgent(Agent):
         distress_threshold: float = 0.70,
         store_raw_audio: bool = False,
         event_store_dir: str = "evidence_store",
+        memory: CallMemory | None = None,
     ) -> None:
+        self._base_instructions = instructions or (
+            "You are a polite, empathetic AI debt collections assistant supporting "
+            "global and Indian languages. Disclose that you are an AI, never use "
+            "pressure wording, and offer a human handoff whenever distress appears. "
+            "Keep every spoken reply to one or two short sentences."
+        )
         super().__init__(
-            instructions=instructions
-            or (
-                "You are a polite, empathetic AI debt collections assistant supporting "
-                "global and Indian languages. Disclose that you are an AI, never use "
-                "pressure wording, and offer a human handoff whenever distress appears."
-            ),
+            instructions=self._base_instructions,
             stt=stt,
             llm=llm,
             tts=tts,
@@ -132,6 +136,8 @@ class CallingAgent(Agent):
         self._room: Optional[rtc.Room] = None
         self._caller_identity: Optional[str] = None
         self._session: Optional[AgentSession] = None
+        self._memory = memory or CallMemory()
+        self._memory_key: Optional[str] = None
         self._audio_tasks: list[asyncio.Task[None]] = []
         self._consumed_track_sids: set[str] = set()
         self.audio_buffer = AudioTurnBuffer()
@@ -153,6 +159,7 @@ class CallingAgent(Agent):
         self.latest_whisper_card: Optional[AgentWhisperCard] = None
         self._latest_safety: Optional[SafetyDecision] = None
         self._latest_cited_clauses: list[str] = []
+        self._turn_at: Optional[float] = None
 
     @property
     def sip_phone_number(self) -> Optional[str]:
@@ -200,6 +207,7 @@ class CallingAgent(Agent):
 
         self.floor_controller.state = FloorState.THINKING
         frame = self.audio_buffer.drain_frame(sample_rate_hz=8000)
+        self._remember("caller", text)
         turn_result = self.evaluate_turn(text, frame)
         logger.info(
             "Text turn from %s | lang=%s | action=%s | handoff=%s | cited=%s",
@@ -233,6 +241,7 @@ class CallingAgent(Agent):
                 if track.kind == rtc.TrackKind.KIND_AUDIO:
                     self._caller_identity = participant.identity
                     self._start_audio_task(track)
+                    asyncio.create_task(self._refresh_memory())
 
             @self._room.on("data_received")
             def _on_data_received(packet: rtc.DataPacket) -> None:
@@ -250,6 +259,11 @@ class CallingAgent(Agent):
 
             if self._session is not None:
                 self._session.on("agent_state_changed", self._on_agent_state_changed)
+
+            # Recall what this caller said last time (computed after the track
+            # scan so the caller identity is known; Discord falls back to the
+            # channel id because a fresh room is used per run).
+            await self._refresh_memory()
 
             self.bus.publish(
                 "ingress_gateway",
@@ -269,11 +283,46 @@ class CallingAgent(Agent):
 
         if self._session is not None:
             self.floor_controller.state = FloorState.SPEAKING
-            await self._session.say(
-                "Hello, you are speaking with an AI collections assistant. "
-                "You can ask for a human specialist at any time. How can I help you today?",
+            returning = bool(self._memory_key and self._memory.has_history(self._memory_key))
+            greeting = (
+                "Hello again. You are speaking with the AI collections assistant. "
+                "I still have our previous conversation on record, so we can pick up "
+                "where we left off. How can I help you today?"
+                if returning
+                else (
+                    "Hello, you are speaking with an AI collections assistant. "
+                    "You can ask for a human specialist at any time. How can I help you today?"
+                )
             )
+            await self._session.say(greeting)
             self.floor_controller.state = FloorState.LISTENING
+
+    def _remember(self, role: str, text: str) -> None:
+        """Persist one turn so the next call can recall it."""
+        if not text or not text.strip() or self._memory_key is None:
+            return
+        self._memory.remember(self._memory_key, role, text)
+
+    async def _refresh_memory(self) -> None:
+        """(Re)compute the memory key and replay history into the instructions.
+
+        The caller identity often arrives after ``on_enter`` (the participant
+        publishes its track a moment later), so this runs again on the first
+        subscribed track and upgrades a room-based key to the caller's key.
+        """
+        room_name = self._room.name if self._room is not None else ""
+        key = memory_key(room_name, self._caller_identity)
+        if key == self._memory_key:
+            return
+        self._memory_key = key
+        recalled = self._memory.prompt_block(key)
+        if recalled:
+            await self.update_instructions(f"{self._base_instructions}\n\n{recalled}")
+            logger.info(
+                "Recalled %d previous turns for %s",
+                len(self._memory.load(key)),
+                key,
+            )
 
     def evaluate_turn(
         self,
@@ -343,6 +392,8 @@ class CallingAgent(Agent):
         if not transcript.strip():
             return
 
+        self._remember("caller", transcript)
+        self._turn_at = time.monotonic()
         self.floor_controller.state = FloorState.THINKING
         frame = self.audio_buffer.drain_frame(sample_rate_hz=8000)
         turn_result = self.evaluate_turn(transcript, frame)
@@ -368,12 +419,14 @@ class CallingAgent(Agent):
         model_settings: object,
     ):
         """Buffer the LLM draft, then enforce the pre-TTS reply guardrail."""
+        t0 = time.monotonic()
         parts: list[str] = []
         async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):  # type: ignore[arg-type]
             if isinstance(chunk, str):
                 parts.append(chunk)
             elif isinstance(chunk, llm.ChatChunk) and chunk.delta:
                 parts.append(chunk.delta.content or "")
+        logger.info("LLM draft ready in %.2fs", time.monotonic() - t0)
 
         safety = self._latest_safety
         if safety is not None and safety.action == SafetyAction.HAND_OFF:
@@ -386,12 +439,14 @@ class CallingAgent(Agent):
 
         draft = "".join(parts)
         if safety is None:
+            self._remember("agent", draft)
             yield draft
             return
 
         reply, allowed, reason = enforce_reply_guardrail(
             draft, self._latest_cited_clauses, safety
         )
+        self._remember("agent", reply)
         self.bus.publish(
             "reply_guardrail.out",
             {
@@ -406,6 +461,12 @@ class CallingAgent(Agent):
         """Track the floor state and emit TTS completion evidence."""
         new_state = getattr(event, "new_state", None)
         if new_state == "speaking":
+            if self._turn_at is not None:
+                logger.info(
+                    "turn -> first audio in %.2fs",
+                    time.monotonic() - self._turn_at,
+                )
+                self._turn_at = None
             self.floor_controller.state = FloorState.SPEAKING
         elif new_state in ("listening", "idle"):
             self.floor_controller.state = FloorState.LISTENING
@@ -496,15 +557,16 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         distress_threshold=settings.affect.distress_threshold,
         store_raw_audio=settings.affect.store_raw_audio,
         event_store_dir=settings.storage.event_store_dir,
+        memory=CallMemory(base_dir=settings.storage.memory_dir),
     )
 
     session = AgentSession(
-        # LiveKit Cloud STT can deliver its final transcript a few hundred ms
-        # after speech ends. Give it room before committing the turn, otherwise
-        # the turn is committed with no words and the agent appears "deaf".
+        # Groq Whisper returns a final transcript in a few hundred ms, so a long
+        # endpointing window only adds dead air. 0.5-2.0 s keeps turns snappy
+        # while still letting slow speakers finish a sentence.
         turn_handling=TurnHandlingOptions(
             turn_detection="vad",
-            endpointing=EndpointingOptions(mode="fixed", min_delay=1.0, max_delay=6.0),
+            endpointing=EndpointingOptions(mode="fixed", min_delay=0.5, max_delay=2.0),
         ),
     )
     agent._session = session

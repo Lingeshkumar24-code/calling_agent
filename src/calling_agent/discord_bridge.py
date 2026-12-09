@@ -8,8 +8,8 @@ existing agent picks it up), and plays the agent's TTS back into the channel.
     export LIVEKIT_URL=... LIVEKIT_API_KEY=... LIVEKIT_API_SECRET=...
     python -m calling_agent.discord_bridge --channel <voice-channel-id>
 
-Then join that voice channel on your phone. The agent auto-dispatches into the
-room and talks to you.
+Then join that voice channel on your phone. The bridge creates a LiveKit room
+and explicitly dispatches the agent worker into it, so the agent talks to you.
 
 Audio path::
 
@@ -40,6 +40,7 @@ import numpy as np
 from dotenv import load_dotenv
 
 from .config import LiveKitSettings
+from .dispatch import create_room_with_agent
 
 logger = logging.getLogger("calling_agent.discord_bridge")
 
@@ -209,43 +210,52 @@ async def run_bridge(
     def _on_participant_connected(participant) -> None:
         logger.info("LiveKit participant joined room %s: %s", room_name, participant.identity)
 
-    async def _wait_for_audience(voice, channel, timeout: float = 300.0) -> None:
+    async def _wait_for_audience(voice, channel, timeout: float = 60.0) -> None:
         """Block until a human is present and Discord can encrypt outgoing audio.
 
         The bot's DAVE/E2EE session stays ``can_encrypt=False`` while it is
         alone in the channel, and Discord silently discards anything it sends
-        in that state. Waiting here keeps the greeting from being wasted.
+        in that state. Waiting here keeps the greeting from being wasted; the
+        wait for a human is unbounded, only the encryption warm-up is capped.
         """
-        started = time.monotonic()
         reported = False
-        while time.monotonic() - started < timeout:
+        while True:
             if voice is None or not voice.is_connected():
                 return
             humans = [m.display_name for m in channel.members if not m.bot]
-            conn = getattr(voice, "_connection", None)
-            dave = getattr(conn, "dave_session", None)
-            ready = bool(getattr(dave, "can_encrypt", False)) if dave is not None else True
-            if humans and ready:
-                logger.info("caller present (%s) and DAVE ready; starting the agent", humans)
-                return
-            if humans and not reported:
+            if humans:
+                break
+            if not reported:
                 reported = True
-                _report_status(
-                    "waiting",
-                    f"{', '.join(humans)} is in {channel.name}; waiting for Discord "
-                    "to finish encrypting the call…",
-                )
-            elif not humans and not reported:
                 _report_status(
                     "waiting",
                     f"Joined {channel.name}. Join the voice channel — the agent "
                     "starts speaking once you are there.",
                 )
-                reported = True
+                logger.info(
+                    "waiting for a caller to join %s before starting the agent",
+                    channel.name,
+                )
             await asyncio.sleep(0.5)
-        logger.warning(
-            "no caller with a ready DAVE session within %.0fs; starting anyway", timeout
-        )
+
+        logger.info("caller present (%s); waiting for DAVE to encrypt", humans)
+        started = time.monotonic()
+        ready = False
+        while time.monotonic() - started < timeout:
+            if voice is None or not voice.is_connected():
+                return
+            conn = getattr(voice, "_connection", None)
+            dave = getattr(conn, "dave_session", None)
+            ready = bool(getattr(dave, "can_encrypt", False)) if dave is not None else True
+            if ready:
+                break
+            await asyncio.sleep(0.5)
+        if ready:
+            logger.info("caller present (%s) and DAVE ready; starting the agent", humans)
+        else:
+            logger.warning(
+                "DAVE not ready after %.0fs with %s present; starting anyway", timeout, humans
+            )
 
     if lk_room is not None:
         lk_room.on("participant_connected", _on_participant_connected)
@@ -431,6 +441,17 @@ async def run_bridge(
             # member is in the channel. Starting the LiveKit room earlier means
             # the agent greets an empty channel and the caller hears silence.
             await _wait_for_audience(voice, channel)
+            # Create the room ourselves and dispatch our worker explicitly, so
+            # only this agent answers. Automatic dispatch would also hand the
+            # call to any stale/unnamed worker in the project, which then sits
+            # in the room publishing silence.
+            await create_room_with_agent(
+                room_name,
+                empty_timeout=120,
+                url=livekit.url,
+                api_key=livekit.api_key,
+                api_secret=livekit.api_secret,
+            )
             await lk_room.connect(livekit.url, _mint_token(livekit, room_name, "discord-bridge"))
             await publish_mic()
             caller_audio_task = asyncio.create_task(_capture_caller_frames())

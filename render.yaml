@@ -23,9 +23,14 @@ services:
       - key: LIVEKIT_API_SECRET
         sync: false
       - key: AGENT_USE_LIVEKIT_INFERENCE
-        value: "true"
+        value: "false"
       - key: AGENT_WORKER_AUTOSTART
         value: "true"
+      # The worker only answers explicit dispatch under this name; the dashboard
+      # bridge creates each room with that dispatch so a stale worker cannot
+      # grab the call and answer with silence.
+      - key: AGENT_DISPATCH_NAME
+        value: "policy-line"
       # LiveKit Cloud inference credits are metered and run out; these free
       # backends keep the agent talking without a card:
       #   TTS -> edge-tts (keyless)   LLM+STT -> Groq free tier (one key)

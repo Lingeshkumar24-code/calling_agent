@@ -150,6 +150,10 @@ class StorageSettings(BaseSettings):
     event_store_dir: str = Field(
         "evidence_store", description="Local append-only JSONL evidence directory"
     )
+    memory_dir: str = Field(
+        "memory_store",
+        description="Local cross-call conversation memory directory (text only)",
+    )
     postgres_dsn: str | None = Field(
         None, description="Optional PostgreSQL DSN for production event persistence"
     )
@@ -169,12 +173,24 @@ class AgentSettings(BaseSettings):
         "You are a polite, empathetic AI debt collections assistant supporting "
         "global and Indian languages (English, Hindi, Kannada, Tamil, Telugu, "
         "Marathi, Bengali, Gujarati). Reply in the borrower's language. "
+        "Always match the language of the caller's most recent message: an "
+        "English question gets an English answer, Hindi gets Hindi. "
         "Disclose that you are an AI at the start of the call, never use "
         "pressure wording, cite only approved policy clauses, and immediately "
         "offer a human handoff if the borrower is distressed or asks for one. "
         "Never invent balances or account figures; when verified account data is "
-        "unavailable, say you will share a written statement or connect a specialist.",
+        "unavailable, say you will share a written statement or connect a specialist. "
+        "Keep every spoken reply to one or two short sentences (about 25 words) "
+        "so the caller is never left waiting, and ask one question at a time.",
         description="System instructions for the agent",
+    )
+    dispatch_name: str = Field(
+        "policy-line",
+        description=(
+            "Explicit-dispatch worker name (AGENT_DISPATCH_NAME). Rooms created "
+            "with this name only reach this worker; empty restores automatic "
+            "dispatch to any registered worker."
+        ),
     )
     log_level: str = Field("info", description="Logging level")
     use_livekit_inference: bool = Field(

@@ -34,6 +34,7 @@ import time
 from pathlib import Path
 
 from .config import LiveKitSettings, SIPProviderSettings
+from .dispatch import create_room_with_agent
 from .phone import SIPPhone, validate_e164
 
 _TRANSPORTS = {"auto": 0, "udp": 1, "tcp": 2, "tls": 3}
@@ -129,9 +130,19 @@ async def dial(
     room: str | None = None,
     wait_seconds: float = 45.0,
 ) -> dict[str, str]:
-    """Place an outbound call; the agent auto-dispatches into the new room."""
+    """Place an outbound call; the worker is dispatched into its room."""
     target = validate_e164(number)
     room_name = room or f"outbound-{target.lstrip('+')}-{int(time.time())}"
+
+    # Create the room and dispatch explicitly before dialing: the worker is
+    # registered under a name, so it does not answer automatic dispatch.
+    await create_room_with_agent(
+        room_name,
+        empty_timeout=120,
+        url=livekit.url,
+        api_key=livekit.api_key,
+        api_secret=livekit.api_secret,
+    )
 
     phone = SIPPhone(
         trunk_id,

@@ -29,6 +29,32 @@ from livekit import api
 ROOT = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(Path(ROOT).parent / ".env")
 TOKEN_TTL = timedelta(hours=12)
+AGENT_DISPATCH_NAME = os.environ.get("AGENT_DISPATCH_NAME", "policy-line").strip()
+
+
+def ensure_room(room: str) -> None:
+    """Create the room and dispatch our agent, so only it answers.
+
+    Without an explicit dispatch the room is open to every unnamed worker in
+    the LiveKit project, including stale ones that can only publish silence.
+    """
+    import asyncio
+
+    async def _go() -> None:
+        agents = (
+            [api.RoomAgentDispatch(agent_name=AGENT_DISPATCH_NAME)]
+            if AGENT_DISPATCH_NAME
+            else []
+        )
+        async with api.LiveKitAPI() as lk:
+            try:
+                await lk.room.create_room(
+                    api.CreateRoomRequest(name=room, empty_timeout=60, agents=agents)
+                )
+            except Exception as exc:  # already exists, or LiveKit unreachable
+                print(f"room {room} not created ({exc}); relying on auto-dispatch", flush=True)
+
+    asyncio.run(_go())
 
 
 def make_token(room: str, identity: str, name: str | None = None) -> str:
@@ -84,6 +110,7 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(400, {"error": "invalid characters"})
 
         try:
+            ensure_room(room)
             token = make_token(room, identity)
         except KeyError as exc:
             return self._json(500, {"error": f"missing env var {exc}"})

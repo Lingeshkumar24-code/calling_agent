@@ -94,6 +94,14 @@ async def ensure_livekit_inbound(number: str) -> dict[str, str]:
         rules = await lk.sip.list_dispatch_rule(api.ListSIPDispatchRuleRequest())
         rule = next((r for r in rules.items if TRUNK_NAME in (r.name or "")), None)
         if rule is None:
+            # The worker registers under a name, so an inbound call must ask for
+            # it explicitly; otherwise automatic dispatch has nobody to pick.
+            agent_name = os.getenv("AGENT_DISPATCH_NAME", "policy-line").strip()
+            rule_kwargs: dict[str, object] = {}
+            if agent_name and hasattr(api, "RoomConfiguration"):
+                rule_kwargs["room_config"] = api.RoomConfiguration(
+                    agents=[api.RoomAgentDispatch(agent_name=agent_name)]
+                )
             rule = await lk.sip.create_dispatch_rule(
                 api.CreateSIPDispatchRuleRequest(
                     rule=api.SIPDispatchRule(
@@ -103,6 +111,7 @@ async def ensure_livekit_inbound(number: str) -> dict[str, str]:
                     ),
                     name=RULE_NAME,
                     trunk_ids=[trunk.sip_trunk_id],
+                    **rule_kwargs,
                 )
             )
 
