@@ -85,6 +85,46 @@ _EMPTY_REPLY_FALLBACK = {
     "ml": "ക്ഷമിക്കണം, എനിക്ക് മനസ്സിലായില്ല. ഒന്നുകൂടി പറയാമോ?",
 }
 
+# Common LLM Hindi/Tamil errors that break natural-sounding replies.
+# Applied before TTS so the caller never hears a typo or mixed-script phrase.
+_REPLY_CORRECTIONS: dict[str, list[tuple[str, str]]] = {
+    "hi": [
+        # LLM sometimes writes "गुटर" instead of "चिंता" (worry)
+        ("गुटर न करें", "चिंता न करें"),
+        ("गुटर", "चिंता"),
+        # Hinglish leakage
+        ("स्पेशल पेमेंट प्लान", "छोटी किस्तों की योजना"),
+        ("स्पेशल प्लान", "छोटी किस्तों की योजना"),
+        ("हoy में", "आज"),
+        ("आज में", "आज"),
+        ("असली एजेंट", "मानव एजेंट"),
+        ("रियल एजेंट", "मानव एजेंट"),
+        # Grammar fixes
+        ("कर सकत हूँ", "कर सकता हूँ"),
+        ("कर सकती हूँ", "कर सकता हूँ"),
+    ],
+    "ta": [
+        # LLM sometimes transliterates English "sorry" instead of Tamil
+        ("சாரிங்கள்", "மன்னிக்கவும்"),
+        # STT/LLM confusion between similar Tamil words
+        ("தவளை", "தவணை"),
+        ("தவளிளைக்", "தவணையை"),
+    ],
+    "en": [
+        # Avoid robotic phrasing
+        ("I am an AI assistant", "I'm an AI assistant"),
+    ],
+}
+
+
+def _correct_reply(reply: str, lang: str) -> str:
+    """Fix common LLM errors in the reply before TTS speaks it."""
+    corrections = _REPLY_CORRECTIONS.get(lang, [])
+    corrected = reply
+    for wrong, right in corrections:
+        corrected = corrected.replace(wrong, right)
+    return corrected
+
 
 def _pop_sentence(text: str) -> tuple[str | None, str]:
     """Split off the first finished sentence, or return ``(None, text)``.
@@ -566,7 +606,19 @@ class CallingAgent(Agent):
             sum(len(getattr(item, "text_content", None) or "") for item in chat_ctx.items),
             len(reply),
         )
-        yield reply
+
+        # Fix common LLM language errors before TTS speaks (typos, mixed-script,
+        # transliterated words) so the caller always hears clean natural speech.
+        corrected = _correct_reply(reply, self._last_language)
+        if corrected != reply:
+            logger.info(
+                "reply corrected (%s): %r -> %r",
+                self._last_language,
+                reply[:60],
+                corrected[:60],
+            )
+            self._remember("agent", corrected)
+        yield corrected
 
     def _on_agent_state_changed(self, event: object) -> None:
         """Track the floor state and emit TTS completion evidence."""

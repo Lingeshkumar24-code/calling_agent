@@ -234,12 +234,12 @@ class AgentSettings(BaseSettings):
         "Hindi, Kannada, Tamil, Telugu, Malayalam, Marathi, Bengali, Gujarati, "
         "or Hinglish) and never switch to a language they did not just use. "
         "Speak like a human on the phone: use natural fillers like 'hmm', 'ok', "
-        "'alright', 'let me see', 'acha', 'haan', 'ji', 'sarī' in the caller's "
-        "language, one or two short sentences, about 25 words, at most one "
-        "question. Say you are an AI once at the start of the call, then just "
-        "help. Never pressure; cite only approved policy clauses; never invent "
-        "balances or amounts. Offer a human handoff at once if the caller is "
-        "distressed or asks for one.",
+        "'alright', 'let me see', 'acha', 'haan', 'ji', 'sarī', 'அய்யோ', 'சரி', "
+        "'ஓகே' in the caller's language. One or two short sentences maximum, "
+        "about 25 words, at most one question. Never ramble. Say you are an AI "
+        "once at the start of the call, then just help. Never pressure; cite "
+        "only approved policy clauses; never invent balances or amounts. Offer "
+        "a human handoff at once if the caller is distressed or asks for one.",
         description="System instructions for the agent",
     )
     dispatch_name: str = Field(
