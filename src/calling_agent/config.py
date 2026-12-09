@@ -277,7 +277,7 @@ class AgentSettings(BaseSettings):
     )
     stt_provider: str = Field(
         "auto",
-        description="STT backend: auto | livekit | deepgram | groq",
+        description="STT backend: auto | livekit | deepgram | groq; OpenRouter chat uses independent STT",
     )
     tts_provider: str = Field(
         "auto",

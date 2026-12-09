@@ -86,6 +86,11 @@ _EMPTY_REPLY_FALLBACK = {
     "ml": "ക്ഷമിക്കണം, എനിക്ക് മനസ്സിലായില്ല. ഒന്നുകൂടി പറയാമോ?",
 }
 
+_LANGUAGE_NAMES = {
+    "en": "English", "hi": "Hindi", "ta": "Tamil", "te": "Telugu",
+    "kn": "Kannada", "ml": "Malayalam", "bn": "Bengali", "gu": "Gujarati",
+}
+
 # Common LLM Hindi/Tamil errors that break natural-sounding replies.
 # Applied before TTS so the caller never hears a typo or mixed-script phrase.
 _REPLY_CORRECTIONS: dict[str, list[tuple[str, str]]] = {
@@ -259,6 +264,7 @@ class CallingAgent(Agent):
         self._session: Optional[AgentSession] = None
         self._memory = memory or CallMemory()
         self._memory_key: Optional[str] = None
+        self._recalled_memory = ""
         self._audio_tasks: list[asyncio.Task[None]] = []
         self._consumed_track_sids: set[str] = set()
         self.audio_buffer = AudioTurnBuffer()
@@ -437,8 +443,9 @@ class CallingAgent(Agent):
             return
         self._memory_key = key
         recalled = self._memory.prompt_block(key)
+        self._recalled_memory = recalled
         if recalled:
-            await self.update_instructions(f"{self._base_instructions}\n\n{recalled}")
+            await self._apply_turn_instructions()
             logger.info(
                 "Recalled %d previous turns for %s",
                 len(self._memory.load(key)),
@@ -522,7 +529,12 @@ class CallingAgent(Agent):
         # Whisper's language_id can confuse similar scripts (Kannada<->Telugu,
         # Telugu<->Hindi), so detect_script_language on the actual transcript
         # text is the ground truth for what language the caller used.
-        self._last_language = detect_script_language(transcript)[:2]
+        self._last_language = detect_script_language(
+            transcript,
+            stt_language=getattr(new_message, "language", None)
+            or getattr(new_message, "language_id", None),
+        )[:2]
+        await self._apply_turn_instructions()
 
         logger.info(
             "Turn from %s | heard=%r | lang=%s | action=%s | handoff=%s | silence=%.1fs | cited=%s",
@@ -537,6 +549,21 @@ class CallingAgent(Agent):
 
         if turn_result.handoff_required and self._sip_handoff_number:
             await self.transfer_to_sip(self._sip_handoff_number)
+
+    async def _apply_turn_instructions(self) -> None:
+        """Refresh model guidance while retaining memory and the active language."""
+        language_name = _LANGUAGE_NAMES.get(self._last_language, "English")
+        language_rule = (
+            f"CURRENT TURN LANGUAGE: {language_name} ({self._last_language}). "
+            f"Reply entirely in {language_name}, using its normal script. "
+            "Do not translate, switch to another language, or mix another Indian "
+            "language. If the transcript is unclear, ask briefly in this language. "
+            "Use natural spoken phrasing and one or two short sentences."
+        )
+        sections = [self._base_instructions, language_rule]
+        if self._recalled_memory:
+            sections.append(self._recalled_memory)
+        await self.update_instructions("\n\n".join(sections))
 
     async def llm_node(
         self,
@@ -564,6 +591,7 @@ class CallingAgent(Agent):
                 "I hear that this is stressful, and I am connecting you to a "
                 "human specialist right now."
             )
+            line = self._translate_fixed_safety_line(line, self._last_language)
             self._remember("agent", line)
             yield line
             return
@@ -600,7 +628,7 @@ class CallingAgent(Agent):
 
         if safety is not None:
             reply, allowed, reason = enforce_reply_guardrail(
-                reply, self._latest_cited_clauses, safety
+                reply, self._latest_cited_clauses, safety, language=self._last_language
             )
             self.bus.publish(
                 "reply_guardrail.out",
@@ -632,6 +660,18 @@ class CallingAgent(Agent):
             )
             self._remember("agent", corrected)
         yield corrected
+
+    @staticmethod
+    def _translate_fixed_safety_line(line: str, language: str) -> str:
+        """Use localized, fixed safety copy for the handoff path."""
+        localized = {
+            "kn": "ನಿಮಗೆ ಇದು ಒತ್ತಡವಾಗಿರುವುದು ನನಗೆ ಅರ್ಥವಾಗುತ್ತದೆ. ಈಗಲೇ ನಿಮ್ಮನ್ನು ಮಾನವ ಪ್ರತಿನಿಧಿಗೆ ಸಂಪರ್ಕಿಸುತ್ತಿದ್ದೇನೆ.",
+            "te": "ఇది మీకు ఒత్తిడిగా ఉందని అర్థం చేసుకుంటున్నాను. ఇప్పుడు మిమ్మల్ని మానవ ప్రతినిధికి కలుపుతున్నాను.",
+            "ta": "இது உங்களுக்கு மனஅழுத்தமாக இருப்பதைப் புரிந்துகொள்கிறேன். இப்போது உங்களை மனித பிரதிநிதியுடன் இணைக்கிறேன்.",
+            "hi": "मैं समझता हूँ कि यह आपके लिए तनावपूर्ण है। अभी आपको एक मानव प्रतिनिधि से जोड़ रहा हूँ।",
+            "ml": "ഇത് നിങ്ങൾക്ക് സമ്മർദ്ദമാണെന്ന് മനസ്സിലാക്കുന്നു. ഇപ്പോൾ നിങ്ങളെ ഒരു മനുഷ്യ പ്രതിനിധിയുമായി ബന്ധിപ്പിക്കുകയാണ്.",
+        }
+        return localized.get(language, line)
 
     def _on_agent_state_changed(self, event: object) -> None:
         """Track the floor state and emit TTS completion evidence."""

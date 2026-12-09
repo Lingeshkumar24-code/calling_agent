@@ -50,6 +50,18 @@ def build_stt(
     """
     backend = _resolve_provider(provider, use_inference=use_inference, fallback="deepgram")
     auto = (provider or "auto").strip().lower() == "auto"
+    # OpenRouter only provides chat completions; it cannot transcribe audio.
+    # When OpenRouter is the selected chat backend, prefer the user's Groq
+    # Whisper credentials for transcription instead of attempting LiveKit STT.
+    llm_provider = ""
+    try:
+        from .config import AgentSettings
+
+        llm_provider = AgentSettings().llm_provider.strip().lower()
+    except Exception:
+        pass
+    if backend == "livekit" and auto and llm_provider == "openrouter" and groq and groq.api_key:
+        backend = "groq"
     if backend == "livekit" and auto and groq is not None and groq.api_key:
         # Free first: a Groq key beats burned-out inference credits.
         backend = "groq"

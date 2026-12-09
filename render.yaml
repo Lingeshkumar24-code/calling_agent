@@ -33,11 +33,11 @@ services:
         value: "policy-line"
       # LiveKit Cloud inference credits are metered and run out; these free
       # backends keep the agent talking without a card:
-      #   TTS -> edge-tts (keyless)   LLM+STT -> Groq free tier (one key)
+      #   TTS -> edge-tts (keyless)   LLM -> OpenRouter   STT -> Groq Whisper
       - key: AGENT_TTS_PROVIDER
         value: "edge"
       - key: AGENT_LLM_PROVIDER
-        value: "groq"
+        value: "openrouter"
       - key: AGENT_STT_PROVIDER
         value: "groq"
       # Indian voice: en-IN-* for English/Hinglish, native voices per script.
@@ -46,11 +46,12 @@ services:
       # large-v3 keeps Indic speech in native script (turbo garbles it).
       - key: GROQ_STT_MODEL
         value: "whisper-large-v3"
-      # qwen answers in ~0.2 s; gpt-oss reasons for ~0.8 s before speaking.
-      - key: GROQ_LLM_MODEL
-        value: "qwen/qwen3.8-27b"
       - key: GROQ_API_KEY
         sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: OPENROUTER_MODEL
+        value: "google/gemma-4-26b-a4b-it:free"
       # Optional Fish Audio TTS key (free tier, not used while TTS is edge).
       - key: FISH_API_KEY
         sync: false

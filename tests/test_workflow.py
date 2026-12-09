@@ -97,6 +97,11 @@ class TestProductionVoiceAwareWorkflow(unittest.TestCase):
         self.assertEqual(detect_script_language("நான் நாளை தருகிறேன்"), "ta")
         # Telugu script detection
         self.assertEqual(detect_script_language("నేను రేపు ఇస్తాను"), "te")
+        # Mixed scripts choose the language with the most native-script text.
+        self.assertEqual(detect_script_language("ನమస్తే తెలుగు తెలుగు"), "te")
+        # Latin transliteration can use the recognizer's detected language.
+        self.assertEqual(detect_script_language("namaskara", stt_language="kn-IN"), "kn")
+        self.assertEqual(detect_script_language("namaskara", stt_language="te"), "te")
 
     def test_multilingual_policy_kb_and_pre_tts_guardrail(self) -> None:
         kb = PolicyKB()
@@ -113,6 +118,13 @@ class TestProductionVoiceAwareWorkflow(unittest.TestCase):
         )
         self.assertFalse(allowed)
         self.assertNotIn("legal action", reply.lower())
+
+        # Safe substitutions must retain the caller's language.
+        reply, allowed, _ = enforce_reply_guardrail(
+            "Pay now or face legal action!", [], safety, language="kn"
+        )
+        self.assertFalse(allowed)
+        self.assertIn("ನಿಮ್ಮ", reply)
 
     def test_durable_jsonl_event_store_and_post_call_report(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

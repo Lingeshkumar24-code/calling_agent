@@ -105,28 +105,61 @@ class StreamBus:
 # Left Lane: Global + Indian Multilingual NLP Analysis (words only)
 # ---------------------------------------------------------------------------
 
-def detect_script_language(text: str, default: str = "en") -> str:
+def detect_script_language(
+    text: str, default: str = "en", *, stt_language: str | None = None
+) -> str:
     """Detect Indian or global language from Unicode script & Hinglish cues."""
+    script_counts: dict[str, int] = {}
     for ch in text:
         code = ord(ch)
+        language = None
         if 0x0900 <= code <= 0x097F:  # Devanagari (Hindi / Marathi)
-            return "hi"
-        if 0x0C80 <= code <= 0x0CFF:  # Kannada
-            return "kn"
-        if 0x0B80 <= code <= 0x0BFF:  # Tamil
-            return "ta"
-        if 0x0C00 <= code <= 0x0C7F:  # Telugu
-            return "te"
-        if 0x0D00 <= code <= 0x0D7F:  # Malayalam
-            return "ml"
-        if 0x0980 <= code <= 0x09FF:  # Bengali
-            return "bn"
-        if 0x0A80 <= code <= 0x0AFF:  # Gujarati
-            return "gu"
-        if 0x0600 <= code <= 0x06FF:  # Arabic
-            return "ar"
+            language = "hi"
+        elif 0x0C80 <= code <= 0x0CFF:  # Kannada
+            language = "kn"
+        elif 0x0B80 <= code <= 0x0BFF:  # Tamil
+            language = "ta"
+        elif 0x0C00 <= code <= 0x0C7F:  # Telugu
+            language = "te"
+        elif 0x0D00 <= code <= 0x0D7F:  # Malayalam
+            language = "ml"
+        elif 0x0980 <= code <= 0x09FF:  # Bengali
+            language = "bn"
+        elif 0x0A80 <= code <= 0x0AFF:  # Gujarati
+            language = "gu"
+        elif 0x0600 <= code <= 0x06FF:  # Arabic
+            language = "ar"
+        if language:
+            script_counts[language] = script_counts.get(language, 0) + 1
+    if script_counts:
+        maximum = max(script_counts.values())
+        # A tied mixture commonly contains a short greeting/loanword in one
+        # script followed by the actual request in another; use the last
+        # script encountered as a stable tie-breaker.
+        tied = {language for language, count in script_counts.items() if count == maximum}
+        for ch in reversed(text):
+            code = ord(ch)
+            reverse_language = (
+                "hi" if 0x0900 <= code <= 0x097F else
+                "kn" if 0x0C80 <= code <= 0x0CFF else
+                "ta" if 0x0B80 <= code <= 0x0BFF else
+                "te" if 0x0C00 <= code <= 0x0C7F else
+                "ml" if 0x0D00 <= code <= 0x0D7F else
+                "bn" if 0x0980 <= code <= 0x09FF else
+                "gu" if 0x0A80 <= code <= 0x0AFF else
+                "ar" if 0x0600 <= code <= 0x06FF else None
+            )
+            if reverse_language in tied:
+                return reverse_language
+        return next(iter(tied))
     if re.search(r"\b(nahi|paise|baat|madad|kal|karunga|chahiye|insaan)\b", text, re.I):
         return "hi"
+    if stt_language:
+        normalized = stt_language.lower().replace("_", "-").split("-")[0]
+        aliases = {"mar": "hi", "hin": "hi", "kan": "kn", "tel": "te", "tam": "ta", "mal": "ml", "ben": "bn", "guj": "gu"}
+        normalized = aliases.get(normalized, normalized)
+        if normalized in {"en", "hi", "kn", "te", "ta", "ml", "bn", "gu", "mr"}:
+            return normalized
     return default
 
 
@@ -399,16 +432,25 @@ def enforce_reply_guardrail(
     cited_clauses: Sequence[str],
     safety: SafetyDecision,
     guardrail: ReplyGuardrail | None = None,
+    *,
+    language: str = "en",
 ) -> tuple[str, bool, str]:
     """Enforce ReplyGuardrail before TTS speaks; substitute safe message if blocked."""
     gr = guardrail or ReplyGuardrail()
     ok, reason = gr.check(draft, cited_clauses, safety)
     if ok:
         return draft, True, reason
+    language_fallbacks = {
+        "kn": "ನಿಮ್ಮ ಆಯ್ಕೆಗಳನ್ನು ಅಧಿಕೃತ ನೀತಿಯ ಪ್ರಕಾರ ಪರಿಶೀಲಿಸಿ ಸಹಾಯ ಮಾಡುತ್ತೇನೆ.",
+        "te": "మీ ఎంపికలను అధికారిక విధానం ప్రకారం పరిశీలించి సహాయం చేస్తాను.",
+        "ta": "உங்கள் விருப்பங்களை அதிகாரப்பூர்வ கொள்கையின்படி சரிபார்த்து உதவுகிறேன்.",
+        "hi": "मैं आधिकारिक नीति के अनुसार आपके विकल्प देखकर मदद करता हूँ।",
+        "ml": "ഔദ്യോഗിക നയമനുസരിച്ച് നിങ്ങളുടെ മാർഗങ്ങൾ പരിശോധിച്ച് സഹായിക്കാം.",
+    }
     safe_fallback = (
-        "Let me connect you with a human specialist who can review your options calmly."
+        language_fallbacks.get(language, "Let me connect you with a human specialist who can review your options calmly.")
         if safety.distress_latched
-        else "Let me check our official policy options and share a supportive payment plan."
+        else language_fallbacks.get(language, "Let me check our official policy options and share a supportive payment plan.")
     )
     return safe_fallback, False, reason
 
