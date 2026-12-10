@@ -62,6 +62,45 @@ Most collection bots sound robotic, cut you off mid-sentence, and only speak Eng
 - **Words lane** — STT → LLM (policy-cited, no invented balances)
 - **Voice lane** — content-invariant acoustic safety + turn-taking
 
+### Why the language is locked, not guessed
+
+Whisper's own language detector cannot separate Indian languages on the short
+turns a phone call produces. Measured against the Groq endpoint with the exact
+Edge voices this bot speaks:
+
+| Audio | Detector says | Same audio forced to `kn` / `te` / `hi` (avg_logprob) |
+|-------|---------------|-----------------------------------|
+| Kannada, 5 s | Kannada ✅ | `kn -0.068` · `te -0.079` · `hi -0.094` |
+| Kannada, 1.5 s | **Telugu** ❌ | wrong script, similar score |
+| Tamil, 5 s | Tamil ✅ | `ml -0.069` · `ta -0.103` ❌ |
+| Kannada, 0.8 s | **English** ❌ | `"Namaskara."` |
+
+Two conclusions drive the design:
+
+1. **Scoring hypotheses does not work.** The wrong language scores as well as
+   the right one, so picking the highest score still picks wrong.
+2. **Forcing a language does work.** With `language=kn`, Whisper writes proper
+   Kannada script. Only *choosing* the language is unreliable.
+
+So the agent locks the language once, then forces every stage into it:
+
+```
+greeting asks  ──▶  caller says "Kannada" / "ಕನ್ನಡ"       ┐
+                    (or a full sentence of ≥24 chars)     │ lock
+                          │                               ┘
+                          ▼
+      STT: update_options(language="kn")   ← transcripts in the right script
+      LLM: per-turn "reply only in Kannada" ← no drift to English
+      TTS: voice pinned to kn-IN-SapnaNeural ← no voice flapping mid-reply
+```
+
+`src/calling_agent/language.py` holds the pure logic (language names in every
+script, common misspellings such as Whisper's `"Canada"`, truncations such as
+`"Kann"`, reply-script checking); `agent.py` applies it per turn. If the model
+still answers in the wrong language, the reply is regenerated with a strict
+directive, then translated, and only then replaced by a short localised line —
+the caller never hears a confident answer in someone else's language.
+
 ---
 
 ## Measured latency (live room, free tier)

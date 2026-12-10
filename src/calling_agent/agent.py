@@ -59,6 +59,15 @@ from .paralinguistics import (
 from .memory import CallMemory, memory_key
 from .phone import SIPPhone
 from .plugins import build_llm, build_stt, build_tts, build_vad
+from .language import (
+    LANGUAGE_NAMES,
+    detect_language_request,
+    is_confusable_language,
+    language_instruction,
+    reply_language_ok,
+    script_language,
+    should_lock_language,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -86,10 +95,7 @@ _EMPTY_REPLY_FALLBACK = {
     "ml": "ക്ഷമിക്കണം, എനിക്ക് മനസ്സിലായില്ല. ഒന്നുകൂടി പറയാമോ?",
 }
 
-_LANGUAGE_NAMES = {
-    "en": "English", "hi": "Hindi", "ta": "Tamil", "te": "Telugu",
-    "kn": "Kannada", "ml": "Malayalam", "bn": "Bengali", "gu": "Gujarati",
-}
+_LANGUAGE_NAMES = LANGUAGE_NAMES
 
 # Common LLM Hindi/Tamil errors that break natural-sounding replies.
 # Applied before TTS so the caller never hears a typo or mixed-script phrase.
@@ -120,6 +126,24 @@ _REPLY_CORRECTIONS: dict[str, list[tuple[str, str]]] = {
         # Avoid robotic phrasing
         ("I am an AI assistant", "I'm an AI assistant"),
     ],
+    "kn": [
+        # qwen sometimes emits a nonsense filler ("ಮಂಡೆ" = head) instead of a
+        # natural "okay". Keep the observed bad phrases out of the caller's ear.
+        ("ಮಂಡೆ ಮಂಡೆ", "ಸರಿ ಸರಿ"),
+        ("ಮಂಡೆ", "ಸರಿ"),
+        ("ಸೆಂಟ್ರಿಲ್ ಟೀಮ್", "ಸೀನಿಯರ್ ತಂಡ"),
+        ("ಸ್ಟ್ಯಾಂಡರ್ರ್ಡ್ ಪ್ರೊಸೀಡರ್", "ನಿಯಮದ ಪ್ರಕಾರ"),
+        ("ಭರ್ಜಾರಿ", "ಚೆನ್ನಾಗಿದೆ"),
+    ],
+    "te": [
+        # Repeated affirmations and invented English team names.
+        ("అవును అవును", "అవునండి"),
+        ("సెంట్రిల్ టీమ్", "సీనియర్ టీమ్"),
+        ("రామేష్ భర్యా", "రమేష్ గారు"),
+    ],
+    "ml": [
+        ("കാര്യമില്ല", "കുഴപ്പമില്ല"),
+    ],
 }
 
 
@@ -132,34 +156,14 @@ def _correct_reply(reply: str, lang: str) -> str:
     return corrected
 
 
-_INDIC_SCRIPT_RANGES = {
-    "hi": ((0x0900, 0x097F),),
-    "bn": ((0x0980, 0x09FF),),
-    "gu": ((0x0A80, 0x0AFF),),
-    "ta": ((0x0B80, 0x0BFF),),
-    "te": ((0x0C00, 0x0C7F),),
-    "kn": ((0x0C80, 0x0CFF),),
-    "ml": ((0x0D00, 0x0D7F),),
-}
-
-
 def _reply_has_foreign_indic_script(text: str, language: str) -> bool:
-    """Reject output that materially mixes another Indic script into the reply."""
-    counts = {code: 0 for code in _INDIC_SCRIPT_RANGES}
-    for char in text:
-        point = ord(char)
-        for code, ranges in _INDIC_SCRIPT_RANGES.items():
-            if any(low <= point <= high for low, high in ranges):
-                counts[code] += 1
-                break
-    total = sum(counts.values())
-    if total < 4:
-        return False
-    target = counts.get(language, 0)
-    foreign = total - target
-    # Small names or quoted words can appear in a second script. Anything
-    # beyond a few characters or 8% of Indic text is a mixed-language reply.
-    return foreign >= 4 and foreign / total >= 0.08
+    """Whether a reply is written in the wrong language for ``language``.
+
+    Delegates to :func:`calling_agent.language.reply_language_ok`, which also
+    catches a fully English answer to an Indian-language caller - the old
+    Indic-only comparison let those through.
+    """
+    return not reply_language_ok(text, language)
 
 
 def _pop_sentence(text: str) -> tuple[str | None, str]:
@@ -291,6 +295,19 @@ class CallingAgent(Agent):
         self._caller_identity: Optional[str] = None
         # Kept so an empty model reply can still apologise in the caller's language.
         self._last_language = "en"
+        # The language the caller chose for this call. Once set, the recogniser,
+        # the model and the voice are all forced into it: Whisper cannot tell
+        # Kannada from Telugu on short turns, so guessing every turn is unsafe.
+        self._locked_language: str | None = None
+        self._language_changed_this_turn = False
+        # Consecutive turns that produced the same script, used to confirm a
+        # language from short utterances before locking the call.
+        self._script_votes: dict[str, int] = {}
+        self._last_transcript = ""
+        self._turns_seen = 0
+        # The "which language?" line is said at most once, so a caller who
+        # ignores it never hears the same prompt twice.
+        self._menu_shown = False
         self._stt_languages: dict[str, str] = {}
         self._session: Optional[AgentSession] = None
         self._memory = memory or CallMemory()
@@ -444,12 +461,13 @@ class CallingAgent(Agent):
             returning = bool(self._memory_key and self._memory.has_history(self._memory_key))
             greeting = (
                 "Hello again, this is the collections team. I still have our last "
-                "conversation on record, so shall we pick up where we left off?"
+                "conversation on record. Shall we continue in the same language?"
                 if returning
                 else (
-                    "Hello, this is the collections team. Just so you know, this "
-                    "call is handled by an AI, and you can ask for a human any "
-                    "time. How may I help you?"
+                    "Namaste, this is the collections team. I'm an AI assistant, so "
+                    "you can ask for a human any time. I can speak English, Hindi, "
+                    "Tamil, Telugu, Kannada or Malayalam. Which language would you "
+                    "prefer?"
                 )
             )
             await self._session.say(greeting)
@@ -548,33 +566,34 @@ class CallingAgent(Agent):
     ) -> None:
         """Called when the user finishes speaking, before the LLM responds."""
         transcript = new_message.text_content or ""
+        self._last_transcript = transcript.strip()
         if not transcript.strip():
+            # Noise or a clipped word: stay silent and keep listening rather
+            # than answering something that was never said.
             return
 
         self._remember("caller", transcript)
         self._turn_at = time.monotonic()
+        self._turns_seen += 1
         self.floor_controller.state = FloorState.THINKING
         frame = self.audio_buffer.drain_frame(sample_rate_hz=8000)
         turn_result = self.evaluate_turn(transcript, frame)
-        # Use script-based language detection as the authoritative source.
-        # Whisper's language_id can confuse similar scripts (Kannada<->Telugu,
-        # Telugu<->Hindi), so detect_script_language on the actual transcript
-        # text is the ground truth for what language the caller used.
-        self._last_language = detect_script_language(
+        self._language_changed_this_turn = await self._resolve_language(
             transcript,
             stt_language=(
                 self._stt_languages.pop(new_message.id, None)
                 or getattr(new_message, "language", None)
                 or getattr(new_message, "language_id", None)
             ),
-        )[:2]
+        )
         await self._apply_turn_instructions()
 
         logger.info(
-            "Turn from %s | heard=%r | lang=%s | action=%s | handoff=%s | silence=%.1fs | cited=%s",
+            "Turn from %s | heard=%r | lang=%s | locked=%s | action=%s | handoff=%s | silence=%.1fs | cited=%s",
             self._caller_identity or "unknown",
             transcript[:120],
             turn_result.language_id,
+            self._locked_language or "-",
             turn_result.action.value,
             turn_result.handoff_required,
             turn_result.silence_timeout_s,
@@ -584,17 +603,120 @@ class CallingAgent(Agent):
         if turn_result.handoff_required and self._sip_handoff_number:
             await self.transfer_to_sip(self._sip_handoff_number)
 
+    async def _resolve_language(self, transcript: str, *, stt_language: str | None) -> bool:
+        """Decide the reply language for this call. Returns True if it changed.
+
+        Order of authority:
+
+        1. An explicit choice ("Kannada", "speak in Tamil", "ಕನ್ನಡ") always
+           wins and locks the call, even if the detector heard something else.
+        2. A language already locked earlier in the call stays locked.
+        3. Otherwise the transcript's own script decides - but only when there
+           is enough of it. Whisper writes 1.5 s of Kannada as Telugu, so a
+           short clip is announced to the model as an unsure guess and is not
+           allowed to lock the call.
+        """
+        previous = self._last_language
+
+        requested = detect_language_request(transcript)
+        if requested:
+            if requested != self._locked_language:
+                logger.info(
+                    "Caller chose %s (%s) - locking the call to it",
+                    requested,
+                    _LANGUAGE_NAMES.get(requested, requested),
+                )
+                self._locked_language = requested
+                await self._sync_stt_language(requested)
+            self._last_language = requested
+            return requested != previous
+
+        if self._locked_language:
+            # Ignore the detector entirely while locked: it is the least
+            # reliable signal we have, and the caller already told us.
+            self._last_language = self._locked_language
+            return False
+
+        script_lang, evidence = script_language(transcript)
+        if script_lang:
+            # Count agreeing turns; reset the others so votes cannot pile up
+            # across a conversation in different languages.
+            for other in list(self._script_votes):
+                if other != script_lang:
+                    del self._script_votes[other]
+            self._script_votes[script_lang] = self._script_votes.get(script_lang, 0) + 1
+            votes = self._script_votes[script_lang]
+        else:
+            votes = 0
+
+        if should_lock_language(script_lang, evidence, votes):
+            logger.info(
+                "Locking call to %s from %d script characters (%d agreeing turn(s))",
+                script_lang,
+                evidence,
+                votes,
+            )
+            self._locked_language = script_lang
+            await self._sync_stt_language(script_lang)
+            self._last_language = script_lang
+            return script_lang != previous
+
+        detected = detect_script_language(transcript, stt_language=stt_language)[:2]
+        self._last_language = detected
+        if is_confusable_language(detected) and evidence < 24:
+            # e.g. Whisper called a short Kannada clip "Telugu". Reply in the
+            # guess but do not lock, so the next full sentence can correct it.
+            logger.info(
+                "Unconfirmed %s guess from a short transcript (%d script chars, %d vote(s)); not locking",
+                detected,
+                evidence,
+                votes,
+            )
+        return detected != previous
+
+    async def _sync_stt_language(self, language: str) -> None:
+        """Force the recogniser into ``language`` for the rest of the call.
+
+        Forcing the language is what makes the transcript come out in the right
+        script; only the *choice* of language was unreliable. Failures here are
+        logged, never raised: a call must keep working even if the STT plugin
+        does not support runtime options.
+        """
+        stt = getattr(self, "stt", None)
+        update = getattr(stt, "update_options", None)
+        if update is None:
+            logger.debug("STT does not support runtime language switching")
+            return
+        try:
+            update(language=language)
+        except Exception as exc:
+            logger.warning("could not force STT language %s: %s", language, str(exc)[:160])
+            return
+        logger.info(
+            "STT now transcribing in %s (%s)",
+            language,
+            _LANGUAGE_NAMES.get(language, language),
+        )
+        tts = getattr(self, "tts", None)
+        pin = getattr(tts, "set_language", None)
+        if pin is not None:
+            try:
+                pin(language)
+            except Exception:
+                logger.debug("could not pin the TTS voice to %s", language, exc_info=True)
+
     async def _apply_turn_instructions(self) -> None:
         """Refresh model guidance while retaining memory and the active language."""
-        language_name = _LANGUAGE_NAMES.get(self._last_language, "English")
-        language_rule = (
-            f"CURRENT TURN LANGUAGE: {language_name} ({self._last_language}). "
-            f"Reply entirely in {language_name}, using its normal script. "
-            "Do not translate, switch to another language, or mix another Indian "
-            "language. If the transcript is unclear, ask briefly in this language. "
-            "Use natural spoken phrasing and one or two short sentences."
+        rule = language_instruction(
+            self._last_language, locked=self._locked_language is not None
         )
-        sections = [self._base_instructions, language_rule]
+        if self._language_changed_this_turn:
+            name = _LANGUAGE_NAMES.get(self._last_language, "English")
+            rule += (
+                f" The caller just chose {name}, so open with one short, warm "
+                f"sentence in {name} acknowledging it, then continue helping."
+            )
+        sections = [self._base_instructions, rule]
         if self._recalled_memory:
             sections.append(self._recalled_memory)
         await self.update_instructions("\n\n".join(sections))
@@ -630,6 +752,17 @@ class CallingAgent(Agent):
             yield line
             return
 
+        menu = self._language_menu_line()
+        if menu is not None:
+            logger.info("Asking for the language again (opening answer was too short)")
+            self._remember("agent", menu)
+            yield menu
+            return
+
+        if not self._last_transcript:
+            logger.info("Empty transcript; staying silent instead of guessing")
+            return
+
         draft: list[str] = []
         try:
             async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):  # type: ignore[arg-type]
@@ -660,44 +793,10 @@ class CallingAgent(Agent):
                 self._last_language,
             )
 
-        if _reply_has_foreign_indic_script(reply, self._last_language):
-            language_name = _LANGUAGE_NAMES.get(self._last_language, "English")
-            logger.warning(
-                "Rejecting mixed-script LLM output for %s; requesting one corrected draft",
-                self._last_language,
+        if not reply_language_ok(reply, self._last_language):
+            reply = await self._ensure_reply_language(
+                chat_ctx, tools, model_settings, reply
             )
-            retry_ctx = chat_ctx.copy()
-            retry_ctx.add_message(
-                role="system",
-                content=(
-                    f"LANGUAGE CORRECTION: The previous draft used another language. "
-                    f"Write the entire answer only in {language_name} ({self._last_language}), "
-                    "using its native script. Do not include Hindi or any other Indian "
-                    "language. Preserve the answer's meaning and keep it to two short sentences."
-                ),
-            )
-            retry_draft: list[str] = []
-            try:
-                async for chunk in Agent.default.llm_node(
-                    self, retry_ctx, tools, model_settings  # type: ignore[arg-type]
-                ):
-                    if isinstance(chunk, str):
-                        retry_draft.append(chunk)
-                    elif isinstance(chunk, llm.ChatChunk) and chunk.delta:
-                        retry_draft.append(chunk.delta.content or "")
-            except Exception as exc:
-                logger.warning("Language correction retry failed: %s", str(exc)[:160])
-            retried = "".join(retry_draft).strip()
-            if retried and not _reply_has_foreign_indic_script(retried, self._last_language):
-                reply = retried
-            else:
-                # A short localized clarification is safer than speaking a
-                # confidently wrong or mixed-language answer to the caller.
-                reply = _empty_reply_fallback(self._last_language)
-                logger.warning(
-                    "LLM repeated mixed-language output; using %s clarification",
-                    self._last_language,
-                )
 
         if safety is not None:
             reply, allowed, reason = enforce_reply_guardrail(
@@ -733,6 +832,97 @@ class CallingAgent(Agent):
             )
             self._remember("agent", corrected)
         yield corrected
+
+    def _language_menu_line(self) -> str | None:
+        """Re-ask for the language when the opening answer was too short to read.
+
+        A bare "Telugu" is an 0.8 s clip, and Whisper turns that into nonsense
+        ("Telle beau"). Replaying a fixed, clear menu is far better than letting
+        the model invent an answer in a language the caller never chose.
+        """
+        if self._locked_language is not None or self._turns_seen > 2:
+            return None
+        if self._menu_shown:
+            return None
+        if self._last_language != "en":
+            return None
+        words = [word for word in self._last_transcript.split() if word]
+        if len(words) > 4:
+            return None
+        self._menu_shown = True
+        return (
+            "Sorry, I missed that. Please tell me the language you prefer - "
+            "English, Hindi, Tamil, Telugu, Kannada or Malayalam - or simply "
+            "start speaking."
+        )
+
+    async def _draft_once(self, chat_ctx, tools, model_settings) -> str:
+        """Run one non-streaming draft through the default LLM node."""
+        parts: list[str] = []
+        try:
+            async for chunk in Agent.default.llm_node(  # type: ignore[arg-type]
+                self, chat_ctx, tools, model_settings
+            ):
+                if isinstance(chunk, str):
+                    parts.append(chunk)
+                elif isinstance(chunk, llm.ChatChunk) and chunk.delta:
+                    parts.append(chunk.delta.content or "")
+        except Exception as exc:
+            logger.warning("LLM draft failed: %s", str(exc)[:160])
+        return "".join(parts).strip()
+
+    async def _ensure_reply_language(
+        self, chat_ctx, tools, model_settings, reply: str
+    ) -> str:
+        """Repair a reply that came back in the wrong language.
+
+        Two cheap repairs before giving up: regenerate with a strict directive,
+        then translate the draft we already have. The apology is the last resort
+        because it is a worse answer than a correctly translated one.
+        """
+        language = self._last_language
+        name = _LANGUAGE_NAMES.get(language, "English")
+        logger.warning(
+            "Reply drafted in the wrong language for %s (%r); repairing",
+            language,
+            reply[:60],
+        )
+
+        retry_ctx = chat_ctx.copy()
+        retry_ctx.add_message(
+            role="system",
+            content=(
+                f"LANGUAGE CORRECTION: the previous draft was not in {name}. Write "
+                f"the whole answer again in {name} ({language}), using its native "
+                "script, with no English sentence and no other Indian language. "
+                "Keep the meaning and keep it to two short spoken sentences."
+            ),
+        )
+        retried = await self._draft_once(retry_ctx, tools, model_settings)
+        if retried and reply_language_ok(retried, language):
+            logger.info("Language correction succeeded for %s", language)
+            return retried
+
+        source = retried or reply
+        translate_ctx = chat_ctx.copy()
+        translate_ctx.add_message(
+            role="system",
+            content=(
+                f"Translate the text below into {name} exactly, keeping its meaning, "
+                f"tone and length. Answer with the {name} text only, written in its "
+                f"native script.\n\n{source}"
+            ),
+        )
+        translated = await self._draft_once(translate_ctx, tools, model_settings)
+        if translated and reply_language_ok(translated, language):
+            logger.info("Translated the reply into %s instead of dropping it", language)
+            return translated
+
+        logger.warning(
+            "Could not repair the reply language for %s; using localized clarification",
+            language,
+        )
+        return _empty_reply_fallback(language)
 
     @staticmethod
     def _translate_fixed_safety_line(line: str, language: str) -> str:
@@ -877,7 +1067,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         # learns callers who pause longer.
         turn_handling=TurnHandlingOptions(
             turn_detection="vad",
-            endpointing=EndpointingOptions(mode="dynamic", min_delay=0.45, max_delay=2.5, alpha=0.85),
+            endpointing=EndpointingOptions(mode="dynamic", min_delay=0.6, max_delay=2.5, alpha=0.85),
         ),
     )
     agent._session = session

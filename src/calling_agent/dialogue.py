@@ -117,10 +117,13 @@ def detect_script_language(
             "tam": "ta", "mal": "ml", "ben": "bn", "guj": "gu",
         }
         normalized_stt = aliases.get(normalized_stt, normalized_stt)
-        # Whisper's language detector analyzes the audio itself. Prefer that
-        # signal when a transcript came out in a neighboring Indic script.
-        if normalized_stt in {"en", "hi", "kn", "te", "ta", "ml", "bn", "gu", "mr"}:
-            return normalized_stt
+        if normalized_stt not in {"en", "hi", "kn", "te", "ta", "ml", "bn", "gu", "mr"}:
+            normalized_stt = ""
+        # NOTE: the detector's verdict is only a tie-breaker now. Its audio-based
+        # language ID confuses Kannada/Telugu and Telugu/Hindi on short phone
+        # audio (measured: a 1.5 s Kannada clip is labelled Telugu), so it must
+        # never override the script the transcript was actually written in.
+        # It is still useful when the transcript came out in Latin script.
     script_counts: dict[str, int] = {}
     for ch in text:
         code = ord(ch)
@@ -164,6 +167,11 @@ def detect_script_language(
             if reverse_language in tied:
                 return reverse_language
         return next(iter(tied))
+    # No Indic script in the transcript: only now is the detector's own verdict
+    # worth anything (it is the difference between "Namaskara" as English and
+    # as Kannada).
+    if normalized_stt:
+        return normalized_stt
     if re.search(r"\b(nahi|paise|baat|madad|kal|karunga|chahiye|insaan)\b", text, re.I):
         return "hi"
     return default

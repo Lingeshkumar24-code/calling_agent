@@ -109,6 +109,17 @@ def build_stt(
     )
 
 
+_SAMPLING: dict[str, object] = {
+    # A 27B model at the provider default (temperature 1.0) invents relatives,
+    # team names and dates in Indian languages - "மேஜர் ராஜா", "రామేష్ భర్యా".
+    # Low temperature keeps the wording varied but the facts grounded, and the
+    # token cap stops a reply from rambling into nonsense.
+    "temperature": 0.3,
+    "top_p": 0.9,
+    "max_completion_tokens": 180,
+}
+
+
 def build_llm(
     settings: LLMProviderSettings,
     *,
@@ -150,6 +161,7 @@ def build_llm(
                 base_url=openrouter.base_url,
                 model=openrouter.model,
                 max_retries=0,
+                **_SAMPLING,  # type: ignore[arg-type]
             )
         ]
         if groq is not None and groq.api_key:
@@ -159,6 +171,7 @@ def build_llm(
                     base_url=groq.base_url,
                     model=groq.llm_model,
                     max_retries=0,
+                    **_SAMPLING,  # type: ignore[arg-type]
                 )
             )
         if len(instances) == 1:
@@ -191,6 +204,7 @@ def build_llm(
                     base_url=groq.base_url,
                     model=model,
                     max_retries=0,
+                    **_SAMPLING,  # type: ignore[arg-type]
                     **extra,
                 )
             )

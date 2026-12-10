@@ -140,6 +140,7 @@ class EdgeTTS(tts.TTS):
         )
         self._voice = voice or _FEMALE_VOICES["latin"]
         self._male = self._voice in _KNOWN_MALE
+        self._pinned_script: str | None = None
         self._rate = rate
         self._volume = volume
         self._pitch = pitch
@@ -157,9 +158,25 @@ class EdgeTTS(tts.TTS):
     def voice(self) -> str:
         return self._voice
 
+    def set_language(self, language: str) -> None:
+        """Pin the voice to one language for the rest of the call.
+
+        Script sniffing per sentence is the right default, but once the caller
+        has chosen a language the model sometimes leaves a whole English clause
+        in a Kannada reply. Sniffing that clause would switch to the English
+        voice in the middle of the answer, so the caller's choice wins.
+        """
+        try:
+            from .language import LANGUAGE_SCRIPT
+
+            script = LANGUAGE_SCRIPT.get(language)
+        except Exception:  # pragma: no cover - never break a live call for this
+            script = None
+        self._pinned_script = script if script and script != "latin" else None
+
     def voice_for(self, text: str) -> str:
-        """Pick the Indian voice that matches the script of ``text``."""
-        script = _script_of(text)
+        """Pick the Indian voice that matches ``text`` (or the pinned language)."""
+        script = self._pinned_script or _script_of(text)
         if script == "latin":
             return self._voice
         table = _MALE_VOICES if self._male else _FEMALE_VOICES

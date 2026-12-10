@@ -103,8 +103,13 @@ class TestProductionVoiceAwareWorkflow(unittest.TestCase):
         # Latin transliteration can use the recognizer's detected language.
         self.assertEqual(detect_script_language("namaskara", stt_language="kn-IN"), "kn")
         self.assertEqual(detect_script_language("namaskara", stt_language="te"), "te")
-        # Audio language metadata overrides a neighboring-script ASR mistake.
-        self.assertEqual(detect_script_language("మీరు చెప్పింది", stt_language="kn"), "kn")
+        # Whisper's own language ID must NOT override the script the transcript
+        # was written in. Measured on the Groq endpoint, a 1.5 s Kannada clip is
+        # labelled "te" and written in Telugu script, while a full Kannada
+        # sentence scores kn -0.068 vs te -0.079 - i.e. the wrong language looks
+        # almost as likely. The script is the only trustworthy signal, so the
+        # Telugu transcript below stays Telugu even when the detector says "kn".
+        self.assertEqual(detect_script_language("మీరు చెప్పింది", stt_language="kn"), "te")
 
     def test_reply_script_guard_rejects_wrong_or_mixed_language(self) -> None:
         telugu = "మీరు చెప్పిన విషయం నాకు అర్థమైంది. నేను సహాయం చేస్తాను."
