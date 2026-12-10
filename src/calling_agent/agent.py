@@ -752,15 +752,15 @@ class CallingAgent(Agent):
             yield line
             return
 
+        if not self._last_transcript:
+            logger.info("Empty transcript; staying silent instead of guessing")
+            return
+
         menu = self._language_menu_line()
         if menu is not None:
             logger.info("Asking for the language again (opening answer was too short)")
             self._remember("agent", menu)
             yield menu
-            return
-
-        if not self._last_transcript:
-            logger.info("Empty transcript; staying silent instead of guessing")
             return
 
         draft: list[str] = []
